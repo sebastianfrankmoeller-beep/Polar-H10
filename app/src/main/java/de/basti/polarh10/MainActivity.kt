@@ -57,8 +57,8 @@ class MainActivity : Activity() {
 
     private val main = Handler(Looper.getMainLooper())
     private var adapter: BluetoothAdapter? = null
-    private var gatt: BluetoothGatt? = null
     private var scanning = false
+    private var scanRole: String? = null
     private var wantConnection = true
     private var screen = "live"
 
@@ -66,11 +66,10 @@ class MainActivity : Activity() {
     private lateinit var ui: UiSettings
 
     // Live-Daten
-    private var battery = -1
-    private var statusMsg = "Starte …"
-    private var sensorName = ""
+    private var statusMsg = ""
     private var lastHr = 0
     private var contact = true
+    private var activeSource = ""
     private val hrHistory = ArrayList<Int>()
     private val rr = ArrayList<Double>()
     private var hrMin = 999
@@ -91,6 +90,49 @@ class MainActivity : Activity() {
     // Sensor-Auswahl
     private val found = LinkedHashMap<String, String>()
 
+    /** Ein verbundenes Gerät (Brustgurt oder Uhr), jeweils eigene Bluetooth-Verbindung. */
+    inner class Sensor(val role: String, val label: String) {
+        var gatt: BluetoothGatt? = null
+        var battery = -1
+        var hr = 0
+        var hrTime = 0L
+        var contact = true
+        var connected = false
+        var hrEnabled = false
+        var name = ""
+        var addr: String? = null
+        var status = "nicht gewählt"
+
+        fun load() {
+            val sp = getSharedPreferences(PREFS, MODE_PRIVATE)
+            addr = sp.getString("addr_$role", null)
+            name = sp.getString("name_$role", "") ?: ""
+            if (addr == null && role == "strap") { // alte Version: ein einzelner Sensor
+                addr = sp.getString("addr", null); name = sp.getString("name", "") ?: ""
+            }
+            status = if (addr != null) "getrennt" else "nicht gewählt"
+        }
+
+        fun assign(a: String, n: String) {
+            addr = a; name = n
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("addr_$role", a).putString("name_$role", n).apply()
+        }
+
+        fun clear() {
+            gatt?.close(); gatt = null
+            addr = null; name = ""; battery = -1; connected = false; hr = 0; hrEnabled = false
+            status = "nicht gewählt"
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .remove("addr_$role").remove("name_$role").remove("addr").remove("name").apply()
+        }
+
+        fun fresh(now: Long) = connected && contact && hr > 0 && now - hrTime < 4000
+    }
+
+    private val strap = Sensor("strap", "Brustgurt")
+    private val watch = Sensor("watch", "Uhr")
+    private val sensors get() = listOf(strap, watch)
+
     // UI-Referenzen der Live-Seite
     private var tvStatus: TextView? = null
     private var tvBat: TextView? = null
@@ -109,7 +151,9 @@ class MainActivity : Activity() {
     private var tvHist: TextView? = null
     private var tvRec: TextView? = null
     private var deviceBox: LinearLayout? = null
-    private var tvSensor: TextView? = null
+    private var tvSensorStrap: TextView? = null
+    private var tvSensorWatch: TextView? = null
+    private var tvWatchBat: TextView? = null
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -124,7 +168,7 @@ class MainActivity : Activity() {
         profile = Profile(this)
         ui = UiSettings(this)
         adapter = (getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
-        sensorName = getSharedPreferences(PREFS, MODE_PRIVATE).getString("name", "") ?: ""
+        strap.load(); watch.load()
         show("live")
     }
 
@@ -142,7 +186,7 @@ class MainActivity : Activity() {
             wantConnection = false
             main.removeCallbacksAndMessages(null)
             stopScan()
-            gatt?.close(); gatt = null
+            for (x in sensors) { x.gatt?.close(); x.gatt = null; x.connected = false; x.hrEnabled = false; if (x.addr != null) x.status = "getrennt" }
         }
     }
 
@@ -169,8 +213,6 @@ class MainActivity : Activity() {
 
     // ================= Verbindung =================
 
-    private fun savedAddr() = getSharedPreferences(PREFS, MODE_PRIVATE).getString("addr", null)
-
     private fun startConnection() {
         val ad = adapter
         if (ad == null || !ad.isEnabled) {
@@ -178,27 +220,32 @@ class MainActivity : Activity() {
             main.postDelayed({ if (wantConnection) startConnection() }, 3000)
             return
         }
-        if (gatt != null) return
-        val saved = savedAddr()
-        if (saved != null) {
-            statusMsg = "Verbinde mit $sensorName …"; refreshUi()
-            connect(ad.getRemoteDevice(saved))
-        } else startScan()
+        if (strap.addr == null && watch.addr == null) {
+            if (!scanning) startScan("strap")
+            return
+        }
+        for (x in sensors) {
+            val a = x.addr
+            if (a != null && x.gatt == null) {
+                x.status = "verbinde …"
+                connect(x, ad.getRemoteDevice(a))
+            }
+        }
+        refreshUi()
     }
 
-    private fun startScan() {
+    private fun startScan(role: String) {
         val scanner = adapter?.bluetoothLeScanner ?: return
-        if (scanning) return
+        stopScan()
         scanning = true
+        scanRole = role
         found.clear()
-        statusMsg = "Suche Pulssensoren … (Gurt anfeuchten / Uhr: Puls senden)"
+        statusMsg = "Suche Pulssensoren für ${if (role == "strap") "den Brustgurt" else "die Uhr"} … (Uhr: Herzfrequenz senden aktivieren)"
         refreshUi(); rebuildDevices()
         val filters = listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(HR_SERVICE)).build())
         val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
         scanner.startScan(filters, settings, scanCb)
-        main.postDelayed({
-            if (scanning) { stopScan(); if (wantConnection && gatt == null && savedAddr() == null) startScan() }
-        }, 30000)
+        main.postDelayed({ if (scanning) { stopScan(); statusMsg = "Suche beendet"; refreshUi() } }, 45000)
     }
 
     private fun stopScan() {
@@ -209,11 +256,10 @@ class MainActivity : Activity() {
 
     private val scanCb = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
+            val addr = result.device.address
+            if (addr == strap.addr || addr == watch.addr) return
             val name = result.device.name ?: result.scanRecord?.deviceName ?: "Pulssensor"
-            if (found[result.device.address] != name) {
-                found[result.device.address] = name
-                rebuildDevices()
-            }
+            if (found[addr] != name) { found[addr] = name; rebuildDevices() }
         }
 
         override fun onScanFailed(errorCode: Int) {
@@ -222,59 +268,62 @@ class MainActivity : Activity() {
     }
 
     private fun chooseDevice(addr: String, name: String) {
+        val role = scanRole ?: "strap"
         stopScan()
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("addr", addr).putString("name", name).apply()
-        sensorName = name
+        val x = if (role == "strap") strap else watch
+        x.gatt?.close(); x.gatt = null
+        x.assign(addr, name)
+        x.status = "verbinde …"
+        statusMsg = ""
         found.clear(); rebuildDevices()
-        connect(adapter!!.getRemoteDevice(addr))
+        connect(x, adapter!!.getRemoteDevice(addr))
     }
 
-    private fun changeSensor() {
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit().remove("addr").remove("name").apply()
-        sensorName = ""
-        gatt?.close(); gatt = null
-        battery = -1
-        startScan()
-    }
-
-    private fun connect(dev: BluetoothDevice) {
+    private fun connect(x: Sensor, dev: BluetoothDevice) {
         main.post {
-            statusMsg = "Verbinde …"; refreshUi()
-            gatt?.close()
-            gatt = dev.connectGatt(this, false, gattCb, BluetoothDevice.TRANSPORT_LE)
+            x.gatt?.close()
+            x.hrEnabled = false
+            x.gatt = dev.connectGatt(this, false, gattCallback(x), BluetoothDevice.TRANSPORT_LE)
+            refreshUi()
         }
     }
 
-    private fun scheduleReconnect() {
-        gatt?.close(); gatt = null
+    private fun scheduleReconnect(x: Sensor) {
+        x.gatt?.close(); x.gatt = null
+        x.connected = false; x.hrEnabled = false
+        if (x.addr == null) return
+        x.status = "getrennt – versuche erneut …"
+        refreshUi()
         if (!wantConnection) return
-        statusMsg = "Verbindung getrennt – versuche erneut …"; refreshUi()
-        main.postDelayed({ if (wantConnection && gatt == null) startConnection() }, 3000)
+        main.postDelayed({
+            val a = x.addr
+            if (wantConnection && a != null && x.gatt == null) connect(x, adapter!!.getRemoteDevice(a))
+        }, 3000)
     }
 
-    private val gattCb = object : BluetoothGattCallback() {
+    private fun gattCallback(x: Sensor) = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, st: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
-                main.post { statusMsg = "Verbunden – lese Dienste …"; refreshUi() }
+                main.post { x.connected = true; x.status = "verbunden – lese Dienste …"; refreshUi() }
                 g.discoverServices()
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                main.post { scheduleReconnect() }
+                main.post { if (x.gatt === g) scheduleReconnect(x) else g.close() }
             }
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, st: Int) {
-            main.post { statusMsg = "Verbunden: $sensorName"; refreshUi() }
+            main.post { x.status = "verbunden"; refreshUi() }
             val bat = g.getService(BAT_SERVICE)?.getCharacteristic(BAT_CHAR)
-            if (bat != null) g.readCharacteristic(bat) else enableHr(g)
+            if (bat != null) g.readCharacteristic(bat) else enableHr(x, g)
         }
 
         @Deprecated("Deprecated in Java")
         override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, st: Int) {
             if (c.uuid == BAT_CHAR && st == BluetoothGatt.GATT_SUCCESS) {
                 val v = c.value
-                if (v != null && v.isNotEmpty()) main.post { setBattery(v[0].toInt() and 0xFF) }
+                if (v != null && v.isNotEmpty()) main.post { setBattery(x, v[0].toInt() and 0xFF) }
             }
-            enableHr(g)
+            enableHr(x, g)
         }
 
         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, st: Int) {
@@ -294,14 +343,16 @@ class MainActivity : Activity() {
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
             val v = c.value ?: return
             when (c.uuid) {
-                HR_CHAR -> parseHr(v)
-                BAT_CHAR -> if (v.isNotEmpty()) main.post { setBattery(v[0].toInt() and 0xFF) }
+                HR_CHAR -> parseHr(x, v)
+                BAT_CHAR -> if (v.isNotEmpty()) main.post { setBattery(x, v[0].toInt() and 0xFF) }
             }
         }
     }
 
-    private fun enableHr(g: BluetoothGatt) {
+    private fun enableHr(x: Sensor, g: BluetoothGatt) {
+        if (x.hrEnabled) return
         val c = g.getService(HR_SERVICE)?.getCharacteristic(HR_CHAR) ?: return
+        x.hrEnabled = true
         g.setCharacteristicNotification(c, true)
         c.getDescriptor(CCC)?.let {
             it.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
@@ -311,7 +362,7 @@ class MainActivity : Activity() {
 
     // ================= Daten =================
 
-    private fun parseHr(v: ByteArray) {
+    private fun parseHr(x: Sensor, v: ByteArray) {
         if (v.isEmpty()) return
         val flags = v[0].toInt() and 0xFF
         var i = 1
@@ -329,14 +380,19 @@ class MainActivity : Activity() {
         }
         val supported = flags and 0x04 != 0
         val ct = if (supported) (flags and 0x02 != 0) else true
-        main.post { onHr(hr, rrList, ct) }
+        main.post { onHr(x, hr, rrList, ct) }
     }
 
-    private fun onHr(hr: Int, rrNew: List<Double>, ct: Boolean) {
+    private fun onHr(x: Sensor, hr: Int, rrNew: List<Double>, ct: Boolean) {
+        val now = System.currentTimeMillis()
+        x.hr = hr; x.hrTime = now; x.contact = ct
+        // Brustgurt hat Vorrang. Die Uhr zählt nur, solange der Gurt keine gültigen Werte liefert.
+        val accept = x === strap || !strap.fresh(now)
+        if (!accept) { return }
         contact = ct
         lastHr = hr
+        activeSource = x.label
         if (!ct || hr <= 0) { refreshUi(); return }
-        val now = System.currentTimeMillis()
         hrHistory.add(hr)
         while (hrHistory.size > 300) hrHistory.removeAt(0)
         hrMin = minOf(hrMin, hr); hrMax = maxOf(hrMax, hr)
@@ -360,15 +416,17 @@ class MainActivity : Activity() {
         refreshUi()
     }
 
-    private fun setBattery(level: Int) {
-        battery = level
-        val sp = getSharedPreferences(PREFS, MODE_PRIVATE)
-        val list = sp.getString("hist", "")!!.split("|").filter { it.isNotBlank() }.toMutableList()
-        val last = list.lastOrNull()?.split(",")?.getOrNull(1)?.toIntOrNull()
-        if (last != level) {
-            list.add("${System.currentTimeMillis()},$level")
-            while (list.size > 50) list.removeAt(0)
-            sp.edit().putString("hist", list.joinToString("|")).apply()
+    private fun setBattery(x: Sensor, level: Int) {
+        x.battery = level
+        if (x === strap) {
+            val sp = getSharedPreferences(PREFS, MODE_PRIVATE)
+            val list = sp.getString("hist", "")!!.split("|").filter { it.isNotBlank() }.toMutableList()
+            val last = list.lastOrNull()?.split(",")?.getOrNull(1)?.toIntOrNull()
+            if (last != level) {
+                list.add("${System.currentTimeMillis()},$level")
+                while (list.size > 50) list.removeAt(0)
+                sp.edit().putString("hist", list.joinToString("|")).apply()
+            }
         }
         main.removeCallbacks(batPoll)
         main.postDelayed(batPoll, 60000)
@@ -377,8 +435,10 @@ class MainActivity : Activity() {
 
     private val batPoll = object : Runnable {
         override fun run() {
-            val g = gatt ?: return
-            g.getService(BAT_SERVICE)?.getCharacteristic(BAT_CHAR)?.let { g.readCharacteristic(it) }
+            for (x in sensors) {
+                val g = x.gatt ?: continue
+                if (x.connected) g.getService(BAT_SERVICE)?.getCharacteristic(BAT_CHAR)?.let { g.readCharacteristic(it) }
+            }
             main.postDelayed(this, 60000)
         }
     }
@@ -490,7 +550,8 @@ class MainActivity : Activity() {
     private fun clearRefs() {
         tvStatus = null; tvBat = null; barBat = null; tvBatInfo = null; tvHr = null; tvHrInfo = null
         tvZone = null; tvZoneRange = null; tvHrv = null; tvKcal = null; tvLoad = null; tvStats = null
-        tvTime = null; chart = null; tvHist = null; tvRec = null; deviceBox = null; tvSensor = null
+        tvTime = null; chart = null; tvHist = null; tvRec = null; deviceBox = null
+        tvSensorStrap = null; tvSensorWatch = null; tvWatchBat = null
     }
 
     // ================= Live-Seite =================
@@ -501,14 +562,19 @@ class MainActivity : Activity() {
         tvStatus = tv(13f, ui.sub())
         body.addView(tvStatus)
 
-        val sensorRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(6), 0, dp(6))
+        fun sensorRow(x: Sensor): TextView {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(4), 0, dp(4))
+            }
+            val t = tv(14f, ui.text(), true)
+            row.addView(t, LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(btn(if (x.addr == null) "Wählen" else "Wechseln") { startScan(x.role) })
+            body.addView(row)
+            return t
         }
-        tvSensor = tv(14f, ui.text(), true)
-        sensorRow.addView(tvSensor, LinearLayout.LayoutParams(0, -2, 1f))
-        sensorRow.addView(btn("Sensor wechseln") { changeSensor() })
-        body.addView(sensorRow)
+        tvSensorStrap = sensorRow(strap)
+        tvSensorWatch = sensorRow(watch)
 
         deviceBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         body.addView(deviceBox)
@@ -528,6 +594,7 @@ class MainActivity : Activity() {
                     tvBatInfo = tv(13f, ui.sub()); l.addView(tvBatInfo)
                     body.addView(card("Batterie", l))
                 }
+                "watch" -> { tvWatchBat = tv(numSize(size, 34f), ui.text(), true); body.addView(card("Akku Uhr", tvWatchBat!!)) }
                 "hr" -> {
                     val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
                     tvHr = tv(numSize(size, 72f), ui.acc(), true); l.addView(tvHr)
@@ -563,7 +630,7 @@ class MainActivity : Activity() {
         val box = deviceBox ?: return
         box.removeAllViews()
         if (found.isEmpty()) return
-        box.addView(tv(13f, ui.sub()).apply { text = "Gefundene Sensoren – antippen zum Verbinden:" })
+        box.addView(tv(13f, ui.sub()).apply { text = "Gefunden für ${if (scanRole == "watch") "die Uhr" else "den Brustgurt"} – antippen:" })
         for ((addr, name) in found) {
             box.addView(btn(name, false) { chooseDevice(addr, name) },
                 LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
@@ -574,9 +641,18 @@ class MainActivity : Activity() {
     private fun refreshUi() {
         if (screen != "live") return
         tvStatus?.text = statusMsg
-        tvSensor?.text = if (sensorName.isNotEmpty()) "Sensor: $sensorName" else "Kein Sensor gewählt"
+        for ((x, t) in listOf(strap to tvSensorStrap, watch to tvSensorWatch)) {
+            t?.text = "${x.label}: " + (if (x.addr == null) "nicht gewählt" else "${x.name} · ${x.status}")
+        }
+        tvWatchBat?.text = when {
+            watch.addr == null -> "Uhr nicht gewählt"
+            !watch.connected -> "Uhr nicht verbunden"
+            watch.battery >= 0 -> "${watch.battery} %"
+            else -> "Uhr sendet keinen Akkustand"
+        }
         tvRec?.text = if (recording) "■ Training beenden" else "● Training starten"
 
+        val battery = strap.battery
         tvBat?.let {
             if (battery >= 0) {
                 it.text = "$battery %"
@@ -589,13 +665,13 @@ class MainActivity : Activity() {
                     battery <= 40 -> "Batterie wird schwächer"
                     else -> "Batterie in Ordnung"
                 }
-            } else { it.text = "-- %"; tvBatInfo?.text = "Sensor meldet keinen Akkustand" }
+            } else { it.text = "-- %"; tvBatInfo?.text = if (strap.addr == null) "Brustgurt nicht gewählt" else if (!strap.connected) "Brustgurt nicht verbunden" else "Gurt meldet keinen Akkustand" }
         }
 
         val ok = contact && lastHr > 0
         tvHr?.text = if (ok) "$lastHr" else "--"
         tvHrInfo?.text = if (!contact) "Kein Hautkontakt – Gurt anfeuchten / enger stellen"
-        else "Max-Puls ${profile.maxHr()} bpm · ${if (ok) (lastHr * 100 / profile.maxHr()) else 0} %"
+        else "Quelle: ${if (activeSource.isEmpty()) "–" else activeSource} · ${if (ok) (lastHr * 100 / profile.maxHr()) else 0} % vom Max-Puls (${profile.maxHr()})"
         if (ok) {
             val z = profile.zone(lastHr)
             tvZone?.text = ZONE_NAMES[z]
@@ -657,6 +733,8 @@ class MainActivity : Activity() {
 
     private fun buildProfile(body: LinearLayout) {
         var male = profile.male
+        val saveHolder = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(saveHolder)
         val sexRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         fun paintSex() {
             sexRow.removeAllViews()
@@ -682,13 +760,14 @@ class MainActivity : Activity() {
         body.addView(card("Ruhepuls (bpm)", eRest))
         body.addView(card("Max-Puls (leer = automatisch)", eMax))
 
+        val saved = tv(14f, "#34D399").apply { setPadding(0, 0, 0, dp(8)) }
         val info = tv(13f, ui.sub())
         fun updInfo() {
             info.text = "Alter ${profile.age()} · Max-Puls ${profile.maxHr()} bpm\n" +
                 (0..5).joinToString("\n") { "${ZONE_NAMES[it]}: ${profile.zoneRange(it)}" }
         }
         updInfo()
-        body.addView(btn("Speichern", true) {
+        val doSave = {
             profile.male = male
             profile.birth = eBirth.text.toString().trim()
             profile.height = eHeight.text.toString().toIntOrNull() ?: profile.height
@@ -696,8 +775,14 @@ class MainActivity : Activity() {
             profile.rest = eRest.text.toString().toIntOrNull() ?: profile.rest
             profile.maxManual = eMax.text.toString().toIntOrNull() ?: 0
             updInfo()
-            statusMsg = "Profil gespeichert"
-        }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+            imm.hideSoftInputFromWindow(body.windowToken, 0)
+            saved.text = "✓ Profil gespeichert: Alter ${profile.age()}, Max-Puls ${profile.maxHr()} bpm"
+        }
+        saveHolder.addView(btn("Speichern", true) { doSave() },
+            LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
+        saveHolder.addView(saved)
+        body.addView(btn("Speichern", true) { doSave() }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
         body.addView(info)
     }
 
