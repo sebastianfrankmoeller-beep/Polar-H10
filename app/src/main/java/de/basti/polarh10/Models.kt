@@ -92,6 +92,10 @@ class UiSettings(ctx: Context) {
             "bat" to "Batterie Brustgurt",
             "watch" to "Akku Uhr",
             "hr" to "Puls",
+            "stroke" to "Schlagzahl (Rudern)",
+            "dist" to "Strecke (Laufen)",
+            "pace" to "Pace (Laufen)",
+            "ecg" to "EKG",
             "zone" to "Pulszone",
             "hrv" to "HRV",
             "kcal" to "Kalorien",
@@ -137,7 +141,7 @@ class UiSettings(ctx: Context) {
 }
 
 /** Ein aufgezeichnetes Training. */
-class Sample(val t: Long, val hr: Int)
+class Sample(val t: Long, val hr: Int, val lat: Double = Double.NaN, val lon: Double = Double.NaN, val dist: Double = 0.0)
 
 object Tcx {
     private fun iso(ms: Long): String {
@@ -146,7 +150,7 @@ object Tcx {
         return f.format(Date(ms))
     }
 
-    fun build(samples: List<Sample>, kcal: Int, sport: String): String {
+    fun build(samples: List<Sample>, kcal: Int, sport: String, distance: Double = 0.0): String {
         val start = samples.first().t
         val secs = ((samples.last().t - start) / 1000).toInt()
         val avg = samples.map { it.hr }.average().toInt()
@@ -155,11 +159,16 @@ object Tcx {
         sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
         sb.append("<TrainingCenterDatabase xmlns=\"http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2\">\n<Activities>\n")
         sb.append("<Activity Sport=\"$sport\">\n<Id>${iso(start)}</Id>\n<Lap StartTime=\"${iso(start)}\">\n")
-        sb.append("<TotalTimeSeconds>$secs</TotalTimeSeconds>\n<DistanceMeters>0</DistanceMeters>\n<Calories>$kcal</Calories>\n")
+        sb.append("<TotalTimeSeconds>$secs</TotalTimeSeconds>\n<DistanceMeters>${distance.toInt()}</DistanceMeters>\n<Calories>$kcal</Calories>\n")
         sb.append("<AverageHeartRateBpm><Value>$avg</Value></AverageHeartRateBpm>\n<MaximumHeartRateBpm><Value>$max</Value></MaximumHeartRateBpm>\n")
         sb.append("<Intensity>Active</Intensity>\n<TriggerMethod>Manual</TriggerMethod>\n<Track>\n")
         for (s in samples) {
-            sb.append("<Trackpoint><Time>${iso(s.t)}</Time><HeartRateBpm><Value>${s.hr}</Value></HeartRateBpm></Trackpoint>\n")
+            sb.append("<Trackpoint><Time>${iso(s.t)}</Time>")
+            if (!s.lat.isNaN() && !s.lon.isNaN()) {
+                sb.append("<Position><LatitudeDegrees>${s.lat}</LatitudeDegrees><LongitudeDegrees>${s.lon}</LongitudeDegrees></Position>")
+                sb.append("<DistanceMeters>${"%.1f".format(Locale.US, s.dist)}</DistanceMeters>")
+            }
+            sb.append("<HeartRateBpm><Value>${s.hr}</Value></HeartRateBpm></Trackpoint>\n")
         }
         sb.append("</Track>\n</Lap>\n</Activity>\n</Activities>\n</TrainingCenterDatabase>\n")
         return sb.toString()

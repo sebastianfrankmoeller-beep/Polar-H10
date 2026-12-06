@@ -18,6 +18,9 @@ import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -52,6 +55,7 @@ class MainActivity : Activity() {
         val BAT_CHAR: UUID = UUID.fromString("00002a19-0000-1000-8000-00805f9b34fb")
         val CCC: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
         const val REQ = 42
+        const val REQ_LOC = 43
         const val PREFS = "polar"
     }
 
@@ -86,6 +90,22 @@ class MainActivity : Activity() {
     private var lastSampleT = 0L
     private var kcal = 0.0
     private var trimp = 0.0
+
+    // Sportart, GPS, EKG/Beschleunigung
+    private var sport = "Rudern"
+    private var distance = 0.0
+    private var curSpeed = 0.0
+    private var lastLoc: Location? = null
+    private var curLat = Double.NaN
+    private var curLon = Double.NaN
+    private val detector = StrokeDetector()
+    private var strokeCount = 0
+    private val ecgRing = FloatArray(Pmd.ECG_RATE * 5)
+    private var ecgPos = 0
+    private var ecgFilled = 0
+    private val ecgRec = IntBuf()
+    private val accRec = IntBuf()
+    private var pmdStart = 0L
 
     // Sensor-Auswahl
     private val found = LinkedHashMap<String, String>()
@@ -127,6 +147,27 @@ class MainActivity : Activity() {
         }
 
         fun fresh(now: Long) = connected && contact && hr > 0 && now - hrTime < 4000
+
+        // Warteschlange: immer nur eine Bluetooth-Operation gleichzeitig
+        private val ops = java.util.ArrayDeque<(BluetoothGatt) -> Unit>()
+        private var busy = false
+
+        fun resetQueue() { ops.clear(); busy = false }
+
+        fun enqueue(op: (BluetoothGatt) -> Unit) {
+            ops.add(op)
+            if (!busy) next()
+        }
+
+        private fun next() {
+            val g = gatt ?: return
+            val op = ops.poll()
+            if (op == null) { busy = false; return }
+            busy = true
+            op(g)
+        }
+
+        fun done() { busy = false; next() }
     }
 
     private val strap = Sensor("strap", "Brustgurt")
@@ -151,6 +192,10 @@ class MainActivity : Activity() {
     private var tvHist: TextView? = null
     private var tvRec: TextView? = null
     private var deviceBox: LinearLayout? = null
+    private var tvStroke: TextView? = null
+    private var tvDist: TextView? = null
+    private var tvPace: TextView? = null
+    private var wave: WaveChart? = null
     private var tvSensorStrap: TextView? = null
     private var tvSensorWatch: TextView? = null
     private var tvWatchBat: TextView? = null
@@ -162,6 +207,21 @@ class MainActivity : Activity() {
         }
     }
 
+    private val fast = object : Runnable {
+        override fun run() {
+            wave?.let { w ->
+                if (ecgFilled > 0) {
+                    val n = ecgFilled
+                    val out = FloatArray(n)
+                    val start = if (ecgFilled < ecgRing.size) 0 else ecgPos
+                    for (i in 0 until n) out[i] = ecgRing[(start + i) % ecgRing.size]
+                    w.setData(out)
+                }
+            }
+            main.postDelayed(this, 250)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -169,6 +229,7 @@ class MainActivity : Activity() {
         ui = UiSettings(this)
         adapter = (getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
         strap.load(); watch.load()
+        sport = getSharedPreferences(PREFS, MODE_PRIVATE).getString("sport", "Rudern") ?: "Rudern"
         show("live")
     }
 
@@ -176,12 +237,14 @@ class MainActivity : Activity() {
         super.onStart()
         wantConnection = true
         main.post(ticker)
+        main.post(fast)
         if (!hasPermissions()) requestPermissions(neededPermissions(), REQ) else startConnection()
     }
 
     override fun onStop() {
         super.onStop()
         main.removeCallbacks(ticker)
+        main.removeCallbacks(fast)
         if (!recording) {
             wantConnection = false
             main.removeCallbacksAndMessages(null)
@@ -191,6 +254,11 @@ class MainActivity : Activity() {
     }
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, res: IntArray) {
+        if (code == REQ_LOC) {
+            statusMsg = if (res.isNotEmpty() && res[0] == PackageManager.PERMISSION_GRANTED) "Standort erlaubt – jetzt Training starten" else "Ohne Standort keine Strecke beim Laufen"
+            refreshUi()
+            return
+        }
         if (code == REQ) {
             if (hasPermissions()) startConnection()
             else { statusMsg = "Bluetooth-Berechtigung fehlt – bitte in den App-Einstellungen erlauben"; refreshUi() }
@@ -312,9 +380,11 @@ class MainActivity : Activity() {
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, st: Int) {
-            main.post { x.status = "verbunden"; refreshUi() }
-            val bat = g.getService(BAT_SERVICE)?.getCharacteristic(BAT_CHAR)
-            if (bat != null) g.readCharacteristic(bat) else enableHr(x, g)
+            main.post {
+                x.status = "verbunden"; refreshUi()
+                x.resetQueue()
+                setupSensor(x, g)
+            }
         }
 
         @Deprecated("Deprecated in Java")
@@ -323,20 +393,15 @@ class MainActivity : Activity() {
                 val v = c.value
                 if (v != null && v.isNotEmpty()) main.post { setBattery(x, v[0].toInt() and 0xFF) }
             }
-            enableHr(x, g)
+            main.post { x.done() }
         }
 
         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, st: Int) {
-            if (d.characteristic.uuid == HR_CHAR) {
-                val bat = g.getService(BAT_SERVICE)?.getCharacteristic(BAT_CHAR)
-                if (bat != null && (bat.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0) {
-                    g.setCharacteristicNotification(bat, true)
-                    bat.getDescriptor(CCC)?.let {
-                        it.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                        g.writeDescriptor(it)
-                    }
-                }
-            }
+            main.post { x.done() }
+        }
+
+        override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, st: Int) {
+            main.post { x.done() }
         }
 
         @Deprecated("Deprecated in Java")
@@ -345,18 +410,90 @@ class MainActivity : Activity() {
             when (c.uuid) {
                 HR_CHAR -> parseHr(x, v)
                 BAT_CHAR -> if (v.isNotEmpty()) main.post { setBattery(x, v[0].toInt() and 0xFF) }
+                Pmd.DATA -> parsePmd(v)
             }
         }
     }
 
-    private fun enableHr(x: Sensor, g: BluetoothGatt) {
-        if (x.hrEnabled) return
-        val c = g.getService(HR_SERVICE)?.getCharacteristic(HR_CHAR) ?: return
-        x.hrEnabled = true
+    private fun writeDesc(x: Sensor, g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) {
         g.setCharacteristicNotification(c, true)
-        c.getDescriptor(CCC)?.let {
-            it.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-            g.writeDescriptor(it)
+        val d = c.getDescriptor(CCC)
+        if (d == null) { x.done(); return }
+        d.value = value
+        if (!g.writeDescriptor(d)) x.done()
+    }
+
+    private fun setupSensor(x: Sensor, g: BluetoothGatt) {
+        val bat = g.getService(BAT_SERVICE)?.getCharacteristic(BAT_CHAR)
+        if (bat != null) x.enqueue { gg -> if (!gg.readCharacteristic(bat)) x.done() }
+        val hrC = g.getService(HR_SERVICE)?.getCharacteristic(HR_CHAR)
+        if (hrC != null) x.enqueue { gg -> writeDesc(x, gg, hrC, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) }
+        if (bat != null && (bat.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0) {
+            x.enqueue { gg -> writeDesc(x, gg, bat, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) }
+        }
+        // EKG und Beschleunigung (nur Polar H10 / Polar-Sensoren)
+        val pmd = g.getService(Pmd.SERVICE)
+        val ctrl = pmd?.getCharacteristic(Pmd.CONTROL)
+        val data = pmd?.getCharacteristic(Pmd.DATA)
+        if (ctrl != null && data != null) {
+            x.enqueue { gg -> writeDesc(x, gg, ctrl, BluetoothGattDescriptor.ENABLE_INDICATION_VALUE) }
+            x.enqueue { gg -> writeDesc(x, gg, data, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) }
+            x.enqueue { gg ->
+                ctrl.value = Pmd.ACC_START
+                if (!gg.writeCharacteristic(ctrl)) x.done()
+            }
+            x.enqueue { gg ->
+                ctrl.value = Pmd.ECG_START
+                if (!gg.writeCharacteristic(ctrl)) x.done()
+            }
+        }
+    }
+
+    /** PMD-Datenpaket: Byte 0 = Typ (0 EKG, 2 Beschleunigung), Byte 9 = Rahmenart. */
+    private fun parsePmd(v: ByteArray) {
+        if (v.size < 11) return
+        val type = v[0].toInt() and 0xFF
+        val frame = v[9].toInt() and 0xFF
+        if (frame and 0x80 != 0) return // komprimierte Rahmen werden nicht unterstützt
+        val now = System.currentTimeMillis()
+        if (type == 0 && frame == 0) {
+            val n = (v.size - 10) / 3
+            val vals = IntArray(n)
+            for (i in 0 until n) {
+                val o = 10 + i * 3
+                var s = (v[o].toInt() and 0xFF) or ((v[o + 1].toInt() and 0xFF) shl 8) or ((v[o + 2].toInt() and 0xFF) shl 16)
+                if (s and 0x800000 != 0) s = s or -0x1000000
+                vals[i] = s
+            }
+            main.post { onEcg(vals) }
+        } else if (type == 2 && frame == 1) {
+            val n = (v.size - 10) / 6
+            val xyz = IntArray(n * 3)
+            for (i in 0 until n) {
+                val o = 10 + i * 6
+                for (k in 0..2) xyz[i * 3 + k] = ((v[o + k * 2].toInt() and 0xFF) or (v[o + k * 2 + 1].toInt() shl 8)).toShort().toInt()
+            }
+            main.post { onAcc(xyz, now) }
+        }
+    }
+
+    private fun onEcg(vals: IntArray) {
+        for (x in vals) {
+            ecgRing[ecgPos] = x.toFloat()
+            ecgPos = (ecgPos + 1) % ecgRing.size
+            if (ecgFilled < ecgRing.size) ecgFilled++
+            if (recording) ecgRec.add(x)
+        }
+    }
+
+    private fun onAcc(xyz: IntArray, now: Long) {
+        val n = xyz.size / 3
+        val a = DoubleArray(3)
+        for (i in 0 until n) {
+            a[0] = xyz[i * 3].toDouble(); a[1] = xyz[i * 3 + 1].toDouble(); a[2] = xyz[i * 3 + 2].toDouble()
+            val t = now - (n - 1 - i) * 1000L / Pmd.ACC_RATE
+            detector.feed(t, a)
+            if (recording) { accRec.add(xyz[i * 3]); accRec.add(xyz[i * 3 + 1]); accRec.add(xyz[i * 3 + 2]) }
         }
     }
 
@@ -410,7 +547,7 @@ class MainActivity : Activity() {
                 kcal += profile.kcalPerMin(hr) * dtMin
                 trimp += profile.trimpPerMin(hr) * dtMin
             }
-            if (lastSampleT == 0L || now - samples.last().t >= 1000) samples.add(Sample(now, hr))
+            if (lastSampleT == 0L || now - samples.last().t >= 1000) samples.add(Sample(now, hr, curLat, curLon, distance))
             lastSampleT = now
         }
         refreshUi()
@@ -437,7 +574,9 @@ class MainActivity : Activity() {
         override fun run() {
             for (x in sensors) {
                 val g = x.gatt ?: continue
-                if (x.connected) g.getService(BAT_SERVICE)?.getCharacteristic(BAT_CHAR)?.let { g.readCharacteristic(it) }
+                if (x.connected) g.getService(BAT_SERVICE)?.getCharacteristic(BAT_CHAR)?.let { c ->
+                    x.enqueue { gg -> if (!gg.readCharacteristic(c)) x.done() }
+                }
             }
             main.postDelayed(this, 60000)
         }
@@ -445,13 +584,49 @@ class MainActivity : Activity() {
 
     // ================= Aufzeichnung =================
 
+    private val locListener = object : LocationListener {
+        override fun onLocationChanged(loc: Location) {
+            if (!recording) return
+            if (loc.hasAccuracy() && loc.accuracy > 30f) return
+            lastLoc?.let { distance += it.distanceTo(loc).toDouble() }
+            lastLoc = loc
+            curLat = loc.latitude; curLon = loc.longitude
+            curSpeed = if (loc.hasSpeed()) loc.speed.toDouble() else 0.0
+        }
+    }
+
+    private fun startGps() {
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION), REQ_LOC)
+            statusMsg = "Standort-Berechtigung erlauben, dann Training erneut starten"
+            return
+        }
+        try {
+            (getSystemService(Context.LOCATION_SERVICE) as LocationManager)
+                .requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, locListener, Looper.getMainLooper())
+        } catch (e: Exception) { statusMsg = "GPS nicht verfügbar" }
+    }
+
+    private fun stopGps() {
+        try { (getSystemService(Context.LOCATION_SERVICE) as LocationManager).removeUpdates(locListener) } catch (_: Exception) {}
+    }
+
     private fun toggleRecording() {
         if (!recording) {
+            if (sport == "Laufen" && checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                startGps(); refreshUi(); return
+            }
             samples.clear(); kcal = 0.0; trimp = 0.0; lastSampleT = 0L
+            distance = 0.0; curSpeed = 0.0; lastLoc = null; curLat = Double.NaN; curLon = Double.NaN
+            strokeCount = 0; ecgRec.clear(); accRec.clear(); pmdStart = System.currentTimeMillis()
+            detector.onStroke = { strokeCount++ }
             recStart = System.currentTimeMillis()
             recording = true
+            if (sport == "Laufen") startGps()
         } else {
             recording = false
+            stopGps()
+            detector.onStroke = null
             saveWorkout()
         }
         refreshUi()
@@ -462,13 +637,26 @@ class MainActivity : Activity() {
     private fun saveWorkout() {
         if (samples.size < 10) { statusMsg = "Training zu kurz – nicht gespeichert"; return }
         val name = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(recStart))
-        File(workoutsDir(), "$name.tcx").writeText(Tcx.build(samples, kcal.roundToInt(), "Other"))
+        val tcxSport = if (sport == "Laufen") "Running" else "Other"
+        File(workoutsDir(), "$name.tcx").writeText(Tcx.build(samples, kcal.roundToInt(), tcxSport, distance))
+        if (ecgRec.size > 0) {
+            val sb = StringBuilder("# start=$pmdStart rate=${Pmd.ECG_RATE} unit=uV\n")
+            for (i in 0 until ecgRec.size) sb.append(ecgRec.data[i]).append('\n')
+            File(workoutsDir(), "${name}_ekg.csv").writeText(sb.toString())
+        }
+        if (accRec.size > 0) {
+            val sb = StringBuilder("# start=$pmdStart rate=${Pmd.ACC_RATE} unit=mG x,y,z\n")
+            var i = 0
+            while (i + 2 < accRec.size) { sb.append(accRec.data[i]).append(',').append(accRec.data[i + 1]).append(',').append(accRec.data[i + 2]).append('\n'); i += 3 }
+            File(workoutsDir(), "${name}_acc.csv").writeText(sb.toString())
+        }
         val secs = (samples.last().t - samples.first().t) / 1000
         val avg = samples.map { it.hr }.average().roundToInt()
         val mx = samples.maxOf { it.hr }
+        val avgSpm = if (sport == "Rudern" && secs > 0) (strokeCount * 60.0 / secs).roundToInt() else 0
         val sp = getSharedPreferences(PREFS, MODE_PRIVATE)
         val list = sp.getString("workouts", "")!!.split("|").filter { it.isNotBlank() }.toMutableList()
-        list.add("$name,$secs,$avg,$mx,${kcal.roundToInt()},${trimp.roundToInt()}")
+        list.add("$name,$secs,$avg,$mx,${kcal.roundToInt()},${trimp.roundToInt()},$sport,$avgSpm,${distance.roundToInt()}")
         sp.edit().putString("workouts", list.joinToString("|")).apply()
         statusMsg = "Training gespeichert (${fmt(secs)})"
     }
@@ -552,6 +740,7 @@ class MainActivity : Activity() {
         tvZone = null; tvZoneRange = null; tvHrv = null; tvKcal = null; tvLoad = null; tvStats = null
         tvTime = null; chart = null; tvHist = null; tvRec = null; deviceBox = null
         tvSensorStrap = null; tvSensorWatch = null; tvWatchBat = null
+        tvStroke = null; tvDist = null; tvPace = null; wave = null
     }
 
     // ================= Live-Seite =================
@@ -580,6 +769,18 @@ class MainActivity : Activity() {
         body.addView(deviceBox)
         rebuildDevices()
 
+        val sportRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 0, 0, dp(8)) }
+        for (sp in listOf("Rudern", "Laufen")) {
+            sportRow.addView(btn(sp, sport == sp) {
+                if (!recording) {
+                    sport = sp
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("sport", sp).apply()
+                    show("live")
+                }
+            }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
+        }
+        body.addView(sportRow)
+
         tvRec = btn("● Training starten", true) { toggleRecording() }
         body.addView(tvRec, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
 
@@ -593,6 +794,18 @@ class MainActivity : Activity() {
                     l.addView(barBat, LinearLayout.LayoutParams(-1, dp(10)))
                     tvBatInfo = tv(13f, ui.sub()); l.addView(tvBatInfo)
                     body.addView(card("Batterie", l))
+                }
+                "stroke" -> if (sport == "Rudern") { tvStroke = tv(numSize(size, 56f), ui.text(), true); body.addView(card("Schlagzahl (Schläge/min)", tvStroke!!)) }
+                "dist" -> if (sport == "Laufen") { tvDist = tv(numSize(size, 34f), ui.text(), true); body.addView(card("Strecke", tvDist!!)) }
+                "pace" -> if (sport == "Laufen") { tvPace = tv(numSize(size, 34f), ui.text(), true); body.addView(card("Pace (min/km)", tvPace!!)) }
+                "ecg" -> {
+                    val w = WaveChart(this)
+                    w.setColors(ui.acc(), ui.sub())
+                    wave = w
+                    val h = when (size) { 1 -> 90; 2 -> 130; else -> 180 }
+                    val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                    l.addView(w, LinearLayout.LayoutParams(-1, dp(h)))
+                    body.addView(card("EKG (letzte 5 s)", l))
                 }
                 "watch" -> { tvWatchBat = tv(numSize(size, 34f), ui.text(), true); body.addView(card("Akku Uhr", tvWatchBat!!)) }
                 "hr" -> {
@@ -685,6 +898,12 @@ class MainActivity : Activity() {
         tvTime?.text = if (recording) fmt((System.currentTimeMillis() - recStart) / 1000) else "–"
         chart?.setData(hrHistory)
         tvHist?.text = histText()
+        tvStroke?.text = if (detector.spm > 0) "${detector.spm.roundToInt()} spm" else "–"
+        tvDist?.text = if (recording || distance > 0) "%.2f km".format(Locale.GERMANY, distance / 1000.0) else "–"
+        tvPace?.text = if (recording && curSpeed > 0.5) {
+            val sec = (1000.0 / curSpeed).roundToInt()
+            "%d:%02d".format(sec / 60, sec % 60)
+        } else "–"
     }
 
     private fun histText(): String {
@@ -712,16 +931,21 @@ class MainActivity : Activity() {
             if (p.size < 6) continue
             val date = try { outf.format(inf.parse(p[0])!!) } catch (_: Exception) { p[0] }
             val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            l.addView(tv(16f, ui.text(), true).apply { text = fmt(p[1].toLong()) })
-            l.addView(tv(14f, ui.text()).apply { text = "Ø ${p[2]} · Max ${p[3]} bpm · ${p[4]} kcal · Belastung ${p[5]}" })
+            val sportName = p.getOrNull(6) ?: ""
+            val spmTxt = p.getOrNull(7)?.toIntOrNull()?.takeIf { it > 0 }?.let { " · Ø $it spm" } ?: ""
+            val distTxt = p.getOrNull(8)?.toIntOrNull()?.takeIf { it > 0 }?.let { " · %.2f km".format(Locale.GERMANY, it / 1000.0) } ?: ""
+            l.addView(tv(16f, ui.text(), true).apply { text = (if (sportName.isNotEmpty()) "$sportName · " else "") + fmt(p[1].toLong()) })
+            l.addView(tv(14f, ui.text()).apply { text = "Ø ${p[2]} · Max ${p[3]} bpm · ${p[4]} kcal · Belastung ${p[5]}$spmTxt$distTxt" })
             l.addView(btn("Löschen") {
                 File(workoutsDir(), "${p[0]}.tcx").delete()
+                File(workoutsDir(), "${p[0]}_ekg.csv").delete()
+                File(workoutsDir(), "${p[0]}_acc.csv").delete()
                 sp.edit().putString("workouts", list.filter { it != entry }.joinToString("|")).apply()
                 show("workouts")
             }, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(8) })
             body.addView(card(date, l))
         }
-        body.addView(tv(12f, ui.sub()).apply { text = "Die Trainings liegen als TCX-Datei in der App (Upload zu Strava folgt)." })
+        body.addView(tv(12f, ui.sub()).apply { text = "Die Trainings liegen als TCX-Datei in der App (Upload zu Strava folgt). EKG und Beschleunigung liegen als CSV daneben.." })
     }
 
     // ================= Profil-Seite =================
