@@ -30,6 +30,8 @@ import android.os.Looper
 import android.os.ParcelUuid
 import android.text.InputType
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.WindowManager
 import android.widget.EditText
@@ -784,8 +786,10 @@ class MainActivity : Activity() {
         tvRec = btn("● Training starten", true) { toggleRecording() }
         body.addView(tvRec, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
 
+        tileViews.clear()
         for ((id, size, vis) in ui.tiles()) {
             if (!vis) continue
+            val before = body.childCount
             when (id) {
                 "bat" -> {
                     val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -836,7 +840,44 @@ class MainActivity : Activity() {
                 }
                 "hist" -> { tvHist = tv(14f, ui.text()); body.addView(card("Akku-Verlauf", tvHist!!)) }
             }
+            if (body.childCount > before) tileViews.add(Pair(id, body.getChildAt(body.childCount - 1)))
         }
+    }
+
+    // Zwei-Finger-Zoom auf einer Kachel: größer/kleiner
+    private val tileViews = ArrayList<Pair<String, View>>()
+    private var pinchId: String? = null
+    private var pinchTotal = 1f
+    private val pinch by lazy {
+        ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
+                pinchTotal = 1f
+                pinchId = null
+                val fx = d.focusX; val fy = d.focusY
+                val loc = IntArray(2)
+                for ((id, v) in tileViews) {
+                    v.getLocationOnScreen(loc)
+                    if (fx >= loc[0] && fx <= loc[0] + v.width && fy >= loc[1] && fy <= loc[1] + v.height) { pinchId = id; break }
+                }
+                return pinchId != null
+            }
+            override fun onScale(d: ScaleGestureDetector): Boolean { pinchTotal *= d.scaleFactor; return true }
+            override fun onScaleEnd(d: ScaleGestureDetector) {
+                val id = pinchId ?: return
+                val l = ui.tiles()
+                val i = l.indexOfFirst { it.first == id }
+                if (i < 0) return
+                val old = l[i].second
+                val nw = when { pinchTotal > 1.15f -> old + 1; pinchTotal < 0.87f -> old - 1; else -> old }.coerceIn(1, 3)
+                pinchId = null
+                if (nw != old) { l[i] = Triple(id, nw, l[i].third); ui.saveTiles(l); show("live") }
+            }
+        })
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (screen == "live") pinch.onTouchEvent(ev)
+        return super.dispatchTouchEvent(ev)
     }
 
     private fun rebuildDevices() {
@@ -1028,28 +1069,23 @@ class MainActivity : Activity() {
         body.addView(card("Akzentfarbe", accRow))
 
         body.addView(tv(13f, ui.sub()).apply {
-            text = "Kacheln: An/Aus · S/M/L Größe · ▲▼ Reihenfolge"; setPadding(0, dp(4), 0, dp(8))
+            text = "Kacheln antippen = auf dem Hauptbildschirm anzeigen oder verstecken. Die Größe änderst du dort mit zwei Fingern (auseinander ziehen = größer, zusammen = kleiner)."
+            setPadding(0, dp(4), 0, dp(8))
         })
 
         val tiles = ui.tiles()
         for ((idx, t) in tiles.withIndex()) {
             val (id, size, vis) = t
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-            row.addView(tv(15f, if (vis) ui.text() else ui.sub()).apply { text = UiSettings.TILES[id] },
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                setOnClickListener {
+                    val l = tiles.toMutableList(); l[idx] = Triple(id, size, !vis)
+                    ui.saveTiles(l); show("layout")
+                }
+            }
+            row.addView(tv(16f, if (vis) ui.text() else ui.sub()).apply { text = UiSettings.TILES[id] },
                 LinearLayout.LayoutParams(0, -2, 1f))
-            fun save(l: List<Triple<String, Int, Boolean>>) { ui.saveTiles(l); show("layout") }
-            row.addView(btn(if (vis) "An" else "Aus") {
-                val l = tiles.toMutableList(); l[idx] = Triple(id, size, !vis); save(l)
-            }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(4) })
-            row.addView(btn(when (size) { 1 -> "S"; 2 -> "M"; else -> "L" }) {
-                val l = tiles.toMutableList(); l[idx] = Triple(id, size % 3 + 1, vis); save(l)
-            }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(4) })
-            row.addView(btn("▲") {
-                if (idx > 0) { val l = tiles.toMutableList(); val x = l.removeAt(idx); l.add(idx - 1, x); save(l) }
-            }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(4) })
-            row.addView(btn("▼") {
-                if (idx < tiles.size - 1) { val l = tiles.toMutableList(); val x = l.removeAt(idx); l.add(idx + 1, x); save(l) }
-            })
+            row.addView(tv(20f, if (vis) ui.acc() else ui.sub(), true).apply { text = if (vis) "✓" else "○" })
             body.addView(card("", row))
         }
         body.addView(btn("Zurücksetzen") {
