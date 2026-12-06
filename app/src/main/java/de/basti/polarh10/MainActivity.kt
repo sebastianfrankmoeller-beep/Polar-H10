@@ -15,6 +15,7 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.content.Intent
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -58,6 +59,7 @@ class MainActivity : Activity() {
         val CCC: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
         const val REQ = 42
         const val REQ_LOC = 43
+        const val REQ_NOTIF = 44
         const val PREFS = "polar"
     }
 
@@ -256,6 +258,7 @@ class MainActivity : Activity() {
     }
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, res: IntArray) {
+        if (code == REQ_NOTIF) return
         if (code == REQ_LOC) {
             statusMsg = if (res.isNotEmpty() && res[0] == PackageManager.PERMISSION_GRANTED) "Standort erlaubt – jetzt Training starten" else "Ohne Standort keine Strecke beim Laufen"
             refreshUi()
@@ -329,6 +332,11 @@ class MainActivity : Activity() {
             val addr = result.device.address
             if (addr == strap.addr || addr == watch.addr) return
             val name = result.device.name ?: result.scanRecord?.deviceName ?: "Pulssensor"
+            val low = name.lowercase()
+            val isWatch = Regex("fenix|fēnix|forerunner|garmin|venu|vivo|epix|instinct|enduro|descent").containsMatchIn(low)
+            val isStrap = low.contains("h10") || low.contains("h9") || low.contains("polar")
+            if (scanRole == "strap" && isWatch) return
+            if (scanRole == "watch" && isStrap && !isWatch) return
             if (found[addr] != name) { found[addr] = name; rebuildDevices() }
         }
 
@@ -624,9 +632,19 @@ class MainActivity : Activity() {
             detector.onStroke = { strokeCount++ }
             recStart = System.currentTimeMillis()
             recording = true
+            if (Build.VERSION.SDK_INT >= 33 &&
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
+            }
+            try {
+                val gps = sport == "Laufen" &&
+                    checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                startForegroundService(Intent(this, RecordService::class.java).putExtra("gps", gps))
+            } catch (e: Exception) { statusMsg = "Hintergrunddienst nicht gestartet" }
             if (sport == "Laufen") startGps()
         } else {
             recording = false
+            stopService(Intent(this, RecordService::class.java))
             stopGps()
             detector.onStroke = null
             saveWorkout()
