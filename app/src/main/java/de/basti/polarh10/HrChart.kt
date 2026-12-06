@@ -19,6 +19,10 @@ class HrChart(context: Context) : View(context) {
         color = Color.parseColor("#8A929C"); textSize = 28f
     }
 
+    fun setColors(accent: String, sub: String) {
+        line.color = Color.parseColor(accent); text.color = Color.parseColor(sub)
+    }
+
     fun setData(list: List<Int>) {
         values.clear(); values.addAll(list); invalidate()
     }
