@@ -124,6 +124,13 @@ class MainActivity : Activity() {
             setPadding(0, dp(8), 0, 0)
         }
         root.addView(hostView)
+        root.addView(TextView(this).apply {
+            text = "Version " + (try { packageManager.getPackageInfo(packageName, 0).versionName } catch (e: Exception) { "?" })
+            setTextColor(Color.parseColor("#777777"))
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setPadding(0, dp(24), 0, 0)
+        })
     }
 
     private fun bigButton(label: String, color: String, onClick: () -> Unit): Button =
