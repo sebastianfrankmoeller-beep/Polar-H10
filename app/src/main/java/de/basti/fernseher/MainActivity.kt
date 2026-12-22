@@ -34,6 +34,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 class MainActivity : Activity() {
 
     private val port = 8765
+    private val knownHosts = listOf("192.168.178.76", "10.58.144.223")
+    @Volatile private var lastScan = ""
     private val ui = Handler(Looper.getMainLooper())
     private val pool = Executors.newFixedThreadPool(48)
     private val running = AtomicBoolean(true)
@@ -163,7 +165,7 @@ class MainActivity : Activity() {
                         hostView.text = host ?: ""
                     } else {
                         statusView.text = "Suche PC ..."
-                        hostView.text = ""
+                        hostView.text = lastScan
                         discover()
                     }
                 }
@@ -177,7 +179,7 @@ class MainActivity : Activity() {
         pool.execute {
             val h = host ?: findHost()
             if (h == null) {
-                ui.post { statusView.text = "PC nicht erreichbar" }
+                ui.post { statusView.text = "PC nicht erreichbar"; hostView.text = lastScan }
                 return@execute
             }
             if (get(h, "/$action") == null) {
@@ -218,8 +220,11 @@ class MainActivity : Activity() {
 
     /** Zuletzt benutzte Adresse zuerst, danach das eigene /24-Netz absuchen. */
     private fun findHost(): String? {
-        prefs().getString("host", null)?.let { if (get(it, "/status", 1200) != null) return remember(it) }
-        for (p in ownPrefixes()) {
+        val cands = (listOfNotNull(prefs().getString("host", null)) + knownHosts).distinct()
+        for (h in cands) { if (get(h, "/status", 1500) != null) return remember(h) }
+        val prefixes = (ownPrefixes() + knownHosts.map { it.substringBeforeLast('.') }).distinct()
+        lastScan = prefixes.joinToString(", ") { "$it.x" }
+        for (p in prefixes) {
             val found = arrayOfNulls<String>(1)
             val latch = CountDownLatch(254)
             for (i in 1..254) {
