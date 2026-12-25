@@ -18,6 +18,7 @@ import android.bluetooth.le.ScanSettings
 import android.content.Intent
 import android.content.Context
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.location.Location
 import android.location.LocationListener
@@ -94,6 +95,7 @@ class MainActivity : Activity() {
     private var recStart = 0L
     private var lastSampleT = 0L
     private var kcal = 0.0
+    private var kcalActive = 0.0
     private var trimp = 0.0
 
     // Sensor-Auswahl
@@ -223,6 +225,11 @@ class MainActivity : Activity() {
             if (hasPermissions()) startConnection()
             else { statusMsg = "Bluetooth-Berechtigung fehlt – bitte in den App-Einstellungen erlauben"; refreshUi() }
         }
+    }
+
+    override fun onConfigurationChanged(c: Configuration) {
+        super.onConfigurationChanged(c)
+        show(screen)
     }
 
     @Deprecated("Deprecated in Java")
@@ -442,6 +449,7 @@ class MainActivity : Activity() {
             if (lastSampleT > 0) {
                 val dtMin = (now - lastSampleT).coerceAtMost(5000) / 60000.0
                 kcal += profile.kcalPerMin(hr) * dtMin
+                kcalActive += (profile.kcalPerMin(hr) - profile.bmrPerMin()).coerceAtLeast(0.0) * dtMin
                 trimp += profile.trimpPerMin(hr) * dtMin
             }
             if (lastSampleT == 0L || now - samples.last().t >= 1000) samples.add(Sample(now, hr))
@@ -491,7 +499,7 @@ class MainActivity : Activity() {
 
     private fun toggleRecording() {
         if (!recording) {
-            samples.clear(); kcal = 0.0; trimp = 0.0; lastSampleT = 0L
+            samples.clear(); kcal = 0.0; kcalActive = 0.0; trimp = 0.0; lastSampleT = 0L
             recStart = System.currentTimeMillis()
             recording = true
             if (Build.VERSION.SDK_INT >= 33 &&
@@ -520,7 +528,7 @@ class MainActivity : Activity() {
         val mx = samples.maxOf { it.hr }
         val sp = getSharedPreferences(PREFS, MODE_PRIVATE)
         val list = sp.getString("workouts", "")!!.split("|").filter { it.isNotBlank() }.toMutableList()
-        list.add("$name,$secs,$avg,$mx,${kcal.roundToInt()},${trimp.roundToInt()}")
+        list.add("$name,$secs,$avg,$mx,${kcal.roundToInt()},${trimp.roundToInt()},${kcalActive.roundToInt()}")
         sp.edit().putString("workouts", list.joinToString("|")).apply()
         statusMsg = "Training gespeichert (${fmt(secs)})"
     }
@@ -636,9 +644,21 @@ class MainActivity : Activity() {
         body.addView(tvRec, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
 
         tileViews.clear()
+        val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val grid = LinearLayout(this).apply { orientation = if (landscape) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL }
+        val colL = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val colR = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        if (landscape) {
+            grid.addView(colL, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
+            grid.addView(colR, LinearLayout.LayoutParams(0, -2, 1f))
+        } else grid.addView(colL, LinearLayout.LayoutParams(-1, -2))
+        body.addView(grid)
+        var visIdx = 0
         for ((id, size, vis) in ui.tiles()) {
             if (!vis) continue
-            val before = body.childCount
+            val tgt = if (landscape && visIdx % 2 == 1) colR else colL
+            visIdx++
+            val before = tgt.childCount
             when (id) {
                 "bat" -> {
                     val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -646,25 +666,34 @@ class MainActivity : Activity() {
                     barBat = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
                     l.addView(barBat, LinearLayout.LayoutParams(-1, dp(10)))
                     tvBatInfo = tv(13f, ui.sub()); l.addView(tvBatInfo)
-                    body.addView(card("Batterie", l))
+                    tgt.addView(card("Batterie", l))
                 }
                 "hr" -> {
                     val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
                     tvHr = tv(numSize(size, 72f), ui.acc(), true); l.addView(tvHr)
                     tvHrInfo = tv(13f, ui.sub()); l.addView(tvHrInfo)
-                    body.addView(card("Puls (bpm)", l))
+                    tgt.addView(card("Puls (bpm)", l))
                 }
                 "zone" -> {
                     val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
                     tvZone = tv(numSize(size, 34f), ui.text(), true); l.addView(tvZone)
                     tvZoneRange = tv(13f, ui.sub()); l.addView(tvZoneRange)
-                    body.addView(card("Pulszone", l))
+                    tgt.addView(card("Pulszone", l))
                 }
-                "hrv" -> { tvHrv = tv(numSize(size, 34f), ui.text(), true); body.addView(card("HRV (RMSSD)", tvHrv!!)) }
-                "kcal" -> { tvKcal = tv(numSize(size, 34f), ui.text(), true); body.addView(card("Kalorien (Training)", tvKcal!!)) }
-                "load" -> { tvLoad = tv(numSize(size, 34f), ui.text(), true); body.addView(card("Belastung (TRIMP)", tvLoad!!)) }
-                "stats" -> { tvStats = tv(15f, ui.text()); body.addView(card("Min / Ø / Max", tvStats!!)) }
-                "time" -> { tvTime = tv(numSize(size, 34f), ui.text(), true); body.addView(card("Trainingszeit", tvTime!!)) }
+                "hrv" -> { tvHrv = tv(numSize(size, 34f), ui.text(), true); tgt.addView(card("HRV (RMSSD)", tvHrv!!)) }
+                "kcal" -> {
+                    tvKcal = tv(numSize(size, 34f), ui.text(), true)
+                    val c = card("Kalorien · ${kcalMode()} (antippen = wechseln)", tvKcal!!)
+                    c.setOnClickListener {
+                        val nm = if (kcalMode() == "Gesamt") "Aktiv" else "Gesamt"
+                        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("kcalMode", nm).apply()
+                        show("live")
+                    }
+                    tgt.addView(c)
+                }
+                "load" -> { tvLoad = tv(numSize(size, 34f), ui.text(), true); tgt.addView(card("Belastung (TRIMP)", tvLoad!!)) }
+                "stats" -> { tvStats = tv(numSize(size, 24f), ui.text()); tgt.addView(card("Min / Ø / Max", tvStats!!)) }
+                "time" -> { tvTime = tv(numSize(size, 34f), ui.text(), true); tgt.addView(card("Trainingszeit", tvTime!!)) }
                 "chart" -> {
                     val c = HrChart(this)
                     c.setColors(ui.acc(), ui.sub())
@@ -672,11 +701,19 @@ class MainActivity : Activity() {
                     val h = when (size) { 1 -> 100; 2 -> 150; else -> 210 }
                     val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
                     l.addView(c, LinearLayout.LayoutParams(-1, dp(h)))
-                    body.addView(card("Pulskurve", l))
+                    tgt.addView(card("Pulskurve", l))
                 }
-                "hist" -> { tvHist = tv(14f, ui.text()); body.addView(card("Akku-Verlauf", tvHist!!)) }
+                "hist" -> { tvHist = tv(numSize(size, 20f), ui.text()); tgt.addView(card("Akku-Verlauf", tvHist!!)) }
             }
-            if (body.childCount > before) tileViews.add(Pair(id, body.getChildAt(body.childCount - 1)))
+            if (tgt.childCount > before) {
+                val tv0 = tgt.getChildAt(tgt.childCount - 1)
+                tileViews.add(Pair(id, tv0))
+                tv0.setOnLongClickListener {
+                    val l = ui.tiles(); val i = l.indexOfFirst { it.first == id }
+                    if (i >= 0) { l[i] = Triple(id, l[i].second % 3 + 1, l[i].third); ui.saveTiles(l); show("live") }
+                    true
+                }
+            }
         }
     }
 
@@ -692,7 +729,7 @@ class MainActivity : Activity() {
                 val fx = d.focusX; val fy = d.focusY
                 val loc = IntArray(2)
                 for ((id, v) in tileViews) {
-                    v.getLocationOnScreen(loc)
+                    v.getLocationInWindow(loc)
                     if (fx >= loc[0] && fx <= loc[0] + v.width && fy >= loc[1] && fy <= loc[1] + v.height) { pinchId = id; break }
                 }
                 return pinchId != null
@@ -704,7 +741,7 @@ class MainActivity : Activity() {
                 val i = l.indexOfFirst { it.first == id }
                 if (i < 0) return
                 val old = l[i].second
-                val nw = when { pinchTotal > 1.15f -> old + 1; pinchTotal < 0.87f -> old - 1; else -> old }.coerceIn(1, 3)
+                val nw = when { pinchTotal > 1.1f -> old + 1; pinchTotal < 0.9f -> old - 1; else -> old }.coerceIn(1, 3)
                 pinchId = null
                 if (nw != old) { l[i] = Triple(id, nw, l[i].third); ui.saveTiles(l); show("live") }
             }
@@ -761,13 +798,16 @@ class MainActivity : Activity() {
         } else { tvZone?.text = "--"; tvZoneRange?.text = "" }
 
         tvHrv?.text = if (rmssd >= 0) "${rmssd.roundToInt()} ms  (Ø RR ${avgRr.roundToInt()} ms)" else "sammle Daten …"
-        tvKcal?.text = if (recording) "${kcal.roundToInt()} kcal" else if (kcal > 0) "${kcal.roundToInt()} kcal (letztes)" else "Training starten"
+        val kShow = if (kcalMode() == "Aktiv") kcalActive else kcal
+        tvKcal?.text = if (recording) "${kShow.roundToInt()} kcal" else if (kcal > 0) "${kShow.roundToInt()} kcal (letztes)" else "Training starten"
         tvLoad?.text = if (recording || trimp > 0) "${trimp.roundToInt()}" else "–"
         tvStats?.text = if (hrCount > 0) "Min $hrMin · Ø ${hrSum / hrCount} · Max $hrMax bpm" else "–"
         tvTime?.text = if (recording) fmt((System.currentTimeMillis() - recStart) / 1000) else "–"
         chart?.setData(hrHistory)
         tvHist?.text = histText()
     }
+
+    private fun kcalMode(): String = getSharedPreferences(PREFS, MODE_PRIVATE).getString("kcalMode", "Gesamt") ?: "Gesamt"
 
     private fun histText(): String {
         val list = getSharedPreferences(PREFS, MODE_PRIVATE).getString("hist", "")!!.split("|").filter { it.isNotBlank() }
@@ -795,7 +835,7 @@ class MainActivity : Activity() {
             val date = try { outf.format(inf.parse(p[0])!!) } catch (_: Exception) { p[0] }
             val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
             l.addView(tv(16f, ui.text(), true).apply { text = fmt(p[1].toLong()) })
-            l.addView(tv(14f, ui.text()).apply { text = "Ø ${p[2]} · Max ${p[3]} bpm · ${p[4]} kcal · Belastung ${p[5]}" })
+            l.addView(tv(14f, ui.text()).apply { text = "Ø ${p[2]} · Max ${p[3]} bpm · ${p[4]} kcal gesamt" + (p.getOrNull(6)?.toIntOrNull()?.let { " · $it aktiv" } ?: "") + " · Belastung ${p[5]}" })
             l.addView(btn("Löschen") {
                 File(workoutsDir(), "${p[0]}.tcx").delete()
                 File(workoutsDir(), "${p[0]}_ekg.csv").delete()
@@ -888,7 +928,7 @@ class MainActivity : Activity() {
         body.addView(card("Akzentfarbe", accRow))
 
         body.addView(tv(13f, ui.sub()).apply {
-            text = "Kacheln antippen = auf dem Hauptbildschirm anzeigen oder verstecken. Die Größe änderst du dort mit zwei Fingern (auseinander ziehen = größer, zusammen = kleiner)."
+            text = "Kacheln antippen = auf dem Hauptbildschirm anzeigen oder verstecken. Größe ändern: auf dem Hauptbildschirm eine Kachel mit zwei Fingern auseinander ziehen (größer) oder zusammen (kleiner), oder die Kachel gedrückt halten (wechselt klein, mittel, groß)."
             setPadding(0, dp(4), 0, dp(8))
         })
 

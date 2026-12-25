@@ -54,6 +54,12 @@ class Profile(ctx: Context) {
         return (kj / 4.184).coerceAtLeast(0.0)
     }
 
+    /** Grundumsatz pro Minute (Mifflin-St Jeor), für die Aktivkalorien. */
+    fun bmrPerMin(): Double {
+        val d = 10 * weight + 6.25 * height - 5 * age() + (if (male) 5 else -161)
+        return d / 1440.0
+    }
+
     /** Belastung nach Banister (TRIMP) pro Minute. */
     fun trimpPerMin(hr: Int): Double {
         val x = ((hr - rest).toDouble() / (maxHr() - rest).coerceAtLeast(1)).coerceIn(0.0, 1.0)
