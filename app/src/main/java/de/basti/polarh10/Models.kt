@@ -90,12 +90,7 @@ class UiSettings(ctx: Context) {
     companion object {
         val TILES = linkedMapOf(
             "bat" to "Batterie Brustgurt",
-            "watch" to "Akku Uhr",
             "hr" to "Puls",
-            "stroke" to "Schlagzahl (Rudern)",
-            "dist" to "Strecke (Laufen)",
-            "pace" to "Pace (Laufen)",
-            "ecg" to "EKG",
             "zone" to "Pulszone",
             "hrv" to "HRV",
             "kcal" to "Kalorien",
@@ -107,7 +102,7 @@ class UiSettings(ctx: Context) {
         )
         val THEMES = listOf("Dunkel", "AMOLED", "Hell")
         val ACCENTS = linkedMapOf("Rot" to "#FF4D5A", "Grün" to "#34D399", "Blau" to "#4DA3FF", "Orange" to "#FFB020", "Violett" to "#B18CFF")
-        const val DEFAULT = "bat:2:1,watch:1:1,hr:3:1,zone:2:1,hrv:2:1,kcal:2:1,load:2:1,stats:1:1,time:1:1,chart:3:1,hist:1:1"
+        const val DEFAULT = "bat:2:1,hr:3:1,zone:2:1,hrv:2:1,kcal:2:1,load:2:1,stats:1:1,time:1:1,chart:3:1,hist:1:1"
     }
 
     var theme: String

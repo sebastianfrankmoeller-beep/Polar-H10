@@ -14,7 +14,7 @@ android {
         // Auf GitHub Actions steigt die Versionsnummer mit jedem Lauf,
         // damit neue Builds als Update über die alte App installiert werden können.
         versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
-        versionName = "1.0.${System.getenv("GITHUB_RUN_NUMBER") ?: "0"}"
+        versionName = "2.0.${System.getenv("GITHUB_RUN_NUMBER") ?: "0"}"
     }
 
     // Fester Debug-Schlüssel im Repository: Alle Builds sind identisch signiert,
