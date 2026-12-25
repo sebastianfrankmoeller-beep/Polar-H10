@@ -450,8 +450,16 @@ class MainActivity : Activity() {
         refreshUi()
     }
 
+    private val batRaw = ArrayList<Int>()
+    private var batLast = -1
+
     private fun setBattery(x: Sensor, level: Int) {
-        x.battery = level
+        // Der H10 meldet den Akku nach Spannung der Knopfzelle: schwankt je nach Last, Wärme und Feuchte.
+        // Darum Mittelwert (Median) der letzten Messungen anzeigen.
+        batLast = level
+        batRaw.add(level)
+        while (batRaw.size > 5) batRaw.removeAt(0)
+        x.battery = batRaw.sorted()[batRaw.size / 2]
         if (x === strap) {
             val sp = getSharedPreferences(PREFS, MODE_PRIVATE)
             val list = sp.getString("hist", "")!!.split("|").filter { it.isNotBlank() }.toMutableList()
@@ -738,7 +746,7 @@ class MainActivity : Activity() {
                     battery <= 15 -> "Batterie fast leer – bald wechseln"
                     battery <= 40 -> "Batterie wird schwächer"
                     else -> "Batterie in Ordnung"
-                }
+                } + " · letzte Messung $batLast % · Ø aus ${batRaw.size}"
             } else { it.text = "-- %"; tvBatInfo?.text = if (strap.addr == null) "Brustgurt nicht gewählt" else if (!strap.connected) "Brustgurt nicht verbunden" else "Gurt meldet keinen Akkustand" }
         }
 
