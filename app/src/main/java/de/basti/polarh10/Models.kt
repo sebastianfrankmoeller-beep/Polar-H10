@@ -109,7 +109,7 @@ class UiSettings(ctx: Context) {
         )
         val THEMES = listOf("Dunkel", "AMOLED", "Hell")
         val ACCENTS = linkedMapOf("Rot" to "#FF4D5A", "Grün" to "#34D399", "Blau" to "#4DA3FF", "Orange" to "#FFB020", "Violett" to "#B18CFF")
-        const val DEFAULT = "clock:2:1,bat:2:1,hr:3:1,zone:2:1,hrv:2:1,kcal:2:1,load:2:1,stats:1:1,time:1:1,chart:3:1,hist:1:1"
+        const val DEFAULT = "clock:80:1,bat:80:1,hr:80:1,zone:80:1,hrv:80:0,kcal:80:1,load:80:0,stats:80:0,time:80:1,chart:80:1,hist:80:0"
     }
 
     var theme: String
@@ -132,6 +132,33 @@ class UiSettings(ctx: Context) {
         }
         for (id in TILES.keys) if (out.none { it.first == id }) { if (id == "clock") out.add(0, Triple(id, 80, true)) else out.add(Triple(id, 80, true)) }
         return out
+    }
+
+    /** Einmalig auf die neue freie Fläche umstellen: Standard-Kacheln, keine alten Positionen. */
+    fun migrate() {
+        if (!sp.contains("canvas_init")) {
+            sp.edit().putString("tiles", DEFAULT).remove("rects_p").remove("rects_l").putBoolean("canvas_init", true).apply()
+        }
+    }
+
+    fun resetCanvas() { sp.edit().remove("rects_p").remove("rects_l").apply() }
+
+    /** Position und Größe je Kachel in Promille der Fläche: x, y, Breite, Höhe. */
+    fun rects(land: Boolean): MutableMap<String, IntArray> {
+        val out = LinkedHashMap<String, IntArray>()
+        for (p in sp.getString(if (land) "rects_l" else "rects_p", "")!!.split(";")) {
+            val s = p.split(":")
+            if (s.size != 5) continue
+            val v = s.drop(1).map { it.toIntOrNull() }
+            if (v.any { it == null }) continue
+            out[s[0]] = intArrayOf(v[0]!!, v[1]!!, v[2]!!, v[3]!!)
+        }
+        return out
+    }
+
+    fun saveRects(land: Boolean, m: Map<String, IntArray>) {
+        sp.edit().putString(if (land) "rects_l" else "rects_p",
+            m.entries.joinToString(";") { "${it.key}:${it.value[0]}:${it.value[1]}:${it.value[2]}:${it.value[3]}" }).apply()
     }
 
     fun saveTiles(l: List<Triple<String, Int, Boolean>>) {

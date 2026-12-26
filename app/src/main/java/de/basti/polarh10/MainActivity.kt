@@ -37,6 +37,8 @@ import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.WindowManager
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.view.ViewTreeObserver
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -197,6 +199,7 @@ class MainActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         profile = Profile(this)
         ui = UiSettings(this)
+        ui.migrate()
         adapter = (getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
         strap.load()
         show("live")
@@ -593,18 +596,31 @@ class MainActivity : Activity() {
         navBtn("Live", "live"); navBtn("Training", "workouts"); navBtn("Profil", "profile"); navBtn("Layout", "layout")
         root.addView(nav)
 
+        if (s == "live") {
+            val header = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(14), dp(2), dp(14), dp(2))
+            }
+            buildLiveHeader(header)
+            root.addView(header)
+            val canvas = FrameLayout(this)
+            root.addView(canvas, LinearLayout.LayoutParams(-1, 0, 1f).apply { setMargins(dp(8), 0, dp(8), dp(8)) })
+            buildCanvas(canvas)
+            setContentView(root)
+            refreshUi()
+            return
+        }
+
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(4), dp(14), dp(24))
         }
         when (s) {
-            "live" -> buildLive(body)
             "workouts" -> buildWorkouts(body)
             "profile" -> buildProfile(body)
             "layout" -> buildLayout(body)
         }
-        scrollView = ScrollView(this).apply { addView(body) }
-        root.addView(scrollView, LinearLayout.LayoutParams(-1, 0, 1f))
+        root.addView(ScrollView(this).apply { addView(body) }, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
         refreshUi()
     }
@@ -621,79 +637,139 @@ class MainActivity : Activity() {
     /** size = Prozent (40..200); 100 = volle Grundgröße. */
     private fun numSize(size: Int, base: Float) = base * size / 100f
 
-    private fun buildLive(body: LinearLayout) {
+    private fun buildLiveHeader(body: LinearLayout) {
         val topRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         topRow.addView(tv(12f, ui.sub()).apply { text = "Polar H10 · Version " + (try { packageManager.getPackageInfo(packageName, 0).versionName } catch (e: Exception) { VERSION }) },
             LinearLayout.LayoutParams(0, -2, 1f))
         topRow.addView(btn(if (editMode) "Fertig" else "Anordnen", editMode) { editMode = !editMode; show("live") })
         body.addView(topRow)
         if (editMode) body.addView(tv(13f, ui.acc()).apply {
-            text = "Anordnen: Kachel mit einem Finger halten und ziehen = verschieben. Mit zwei Fingern auseinander oder zusammen ziehen = Größe, stufenlos."
+            text = "Anordnen: Kachel ziehen = verschieben. Ecke unten rechts ziehen = Breite und Höhe frei. Zwei Finger auseinander oder zusammen = Größe."
             setPadding(0, dp(6), 0, dp(6))
         })
         tvStatus = tv(13f, ui.sub())
         body.addView(tvStatus)
 
-        fun sensorRow(x: Sensor): TextView {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(4), 0, dp(4))
-            }
-            val t = tv(14f, ui.text(), true)
-            row.addView(t, LinearLayout.LayoutParams(0, -2, 1f))
-            row.addView(btn(if (x.addr == null) "Wählen" else "Wechseln") { startScan(x.role) })
-            body.addView(row)
-            return t
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, dp(4))
         }
-        tvSensorStrap = sensorRow(strap)
+        val t = tv(14f, ui.text(), true)
+        row.addView(t, LinearLayout.LayoutParams(0, -2, 1f))
+        row.addView(btn(if (strap.addr == null) "Wählen" else "Wechseln") { startScan(strap.role) })
+        body.addView(row)
+        tvSensorStrap = t
 
         deviceBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         body.addView(deviceBox)
         rebuildDevices()
 
         tvRec = btn("● Training starten", true) { toggleRecording() }
-        body.addView(tvRec, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
+        body.addView(tvRec, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
+    }
 
-        val landscape = !editMode && resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        val grid = LinearLayout(this).apply { orientation = if (landscape) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL }
-        val colL = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val colR = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        if (landscape) {
-            grid.addView(colL, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
-            grid.addView(colR, LinearLayout.LayoutParams(0, -2, 1f))
-        } else grid.addView(colL, LinearLayout.LayoutParams(-1, -2))
-        body.addView(grid)
-        var visIdx = 0
-        for ((id, size, vis) in ui.tiles()) {
-            if (!vis) continue
-            val tgt = if (landscape && visIdx % 2 == 1) colR else colL
-            visIdx++
-            val before = tgt.childCount
+    // ===== Freie Fläche: Kacheln beliebig platzieren und in Breite/Höhe ändern =====
+    private var editMode = false
+
+    /** Grundgröße (dp) je Kachel: Schrift skaliert mit dem kleineren Verhältnis von Breite/Höhe dazu. */
+    private val REFS = mapOf(
+        "clock" to Pair(190, 90), "bat" to Pair(330, 140), "hr" to Pair(330, 150), "zone" to Pair(220, 100),
+        "hrv" to Pair(320, 90), "kcal" to Pair(300, 90), "load" to Pair(150, 90), "stats" to Pair(360, 70),
+        "time" to Pair(150, 90), "chart" to Pair(330, 170), "hist" to Pair(260, 190)
+    )
+
+    private fun isLand() = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+
+    private fun buildCanvas(canvas: FrameLayout) {
+        canvas.setPadding(0, 0, 0, 0)
+        canvas.viewTreeObserver.addOnGlobalLayoutListener(object : ViewTreeObserver.OnGlobalLayoutListener {
+            override fun onGlobalLayout() {
+                if (canvas.width > 0 && canvas.height > 0) {
+                    canvas.viewTreeObserver.removeOnGlobalLayoutListener(this)
+                    placeTiles(canvas)
+                }
+            }
+        })
+    }
+
+    private fun defaultRects(vis: List<String>, cw: Int, ch: Int, land: Boolean): Map<String, IntArray> {
+        val cols = if (land) 4 else 2
+        val gap = dp(8)
+        val colW = (cw - gap * (cols - 1)) / cols
+        val density = resources.displayMetrics.density
+        class T(val id: String, val x: Int, val y: Int, val w: Int, val h: Int)
+        val list = ArrayList<T>()
+        var col = 0; var y = 0; var rowH = 0
+        for (id in vis) {
+            val ref = REFS[id] ?: continue
+            val span = Math.round(ref.first / (colW / density)).coerceIn(1, cols)
+            if (col + span > cols) { y += rowH + gap; col = 0; rowH = 0 }
+            val h = dp(ref.second)
+            list.add(T(id, col * (colW + gap), y, span * colW + (span - 1) * gap, h))
+            col += span; rowH = maxOf(rowH, h)
+        }
+        val total = y + rowH
+        val k = if (total > ch) ch.toFloat() / total else 1f
+        val out = HashMap<String, IntArray>()
+        for (t in list) out[t.id] = intArrayOf(t.x * 1000 / cw, (t.y * k * 1000 / ch).toInt(), t.w * 1000 / cw, (t.h * k * 1000 / ch).toInt())
+        return out
+    }
+
+    private fun placeTiles(canvas: FrameLayout) {
+        val cw = canvas.width; val ch = canvas.height
+        val land = isLand()
+        val vis = ui.tiles().filter { it.third }.map { it.first }
+        val saved = ui.rects(land)
+        val def = defaultRects(vis, cw, ch, land)
+        val density = resources.displayMetrics.density
+        for (id in vis) {
+            val r = saved[id] ?: def[id] ?: continue
+            val w = (r[2] * cw / 1000).coerceIn(dp(70), cw)
+            val h = (r[3] * ch / 1000).coerceIn(dp(50), ch)
+            val x = (r[0] * cw / 1000).coerceIn(0, cw - w)
+            val y = (r[1] * ch / 1000).coerceIn(0, ch - h)
+            val ref = REFS[id] ?: Pair(200, 100)
+            val f = minOf((w / density) / ref.first, (h / density) / ref.second).coerceIn(0.35f, 3f)
+            val card = buildTile(id, (f * 100).toInt()) ?: continue
+            (card as? LinearLayout)?.gravity = Gravity.CENTER_VERTICAL
+            val wrap = FrameLayout(this)
+            wrap.addView(card, FrameLayout.LayoutParams(-1, -1))
+            wrap.tag = id
+            canvas.addView(wrap, FrameLayout.LayoutParams(w, h).apply {
+                leftMargin = x; topMargin = y; gravity = Gravity.TOP or Gravity.START
+            })
+            if (editMode) attachEdit(wrap, id, canvas)
+        }
+        refreshUi()
+    }
+
+    private fun buildTile(id: String, size: Int): View? {
+        val tgt = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
             when (id) {
                 "bat" -> {
                     val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
                     tvBat = tv(numSize(size, 56f), ui.text(), true); l.addView(tvBat)
                     barBat = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
                     l.addView(barBat, LinearLayout.LayoutParams(-1, dp(10)))
-                    tvBatInfo = tv(13f, ui.sub()); l.addView(tvBatInfo)
+                    tvBatInfo = tv(maxOf(9f, numSize(size, 13f)), ui.sub()); l.addView(tvBatInfo)
                     tgt.addView(card("Batterie", l))
                 }
-                "clock" -> { tvClock = tv(numSize(size, 56f), ui.text(), true); tgt.addView(card("Uhrzeit", tvClock!!)) }
+                "clock" -> { tvClock = tv(numSize(size, 40f), ui.text(), true); tgt.addView(card("Uhrzeit", tvClock!!)) }
                 "hr" -> {
                     val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
                     tvHr = tv(numSize(size, 72f), ui.acc(), true); l.addView(tvHr)
-                    tvHrInfo = tv(13f, ui.sub()); l.addView(tvHrInfo)
+                    tvHrInfo = tv(maxOf(9f, numSize(size, 13f)), ui.sub()); l.addView(tvHrInfo)
                     tgt.addView(card("Puls (bpm)", l))
                 }
                 "zone" -> {
                     val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-                    tvZone = tv(numSize(size, 34f), ui.text(), true); l.addView(tvZone)
-                    tvZoneRange = tv(13f, ui.sub()); l.addView(tvZoneRange)
+                    tvZone = tv(numSize(size, 22f), ui.text(), true); l.addView(tvZone)
+                    tvZoneRange = tv(maxOf(9f, numSize(size, 13f)), ui.sub()); l.addView(tvZoneRange)
                     tgt.addView(card("Pulszone", l))
                 }
-                "hrv" -> { tvHrv = tv(numSize(size, 34f), ui.text(), true); tgt.addView(card("HRV (RMSSD)", tvHrv!!)) }
+                "hrv" -> { tvHrv = tv(numSize(size, 26f), ui.text(), true); tgt.addView(card("HRV (RMSSD)", tvHrv!!)) }
                 "kcal" -> {
-                    tvKcal = tv(numSize(size, 34f), ui.text(), true)
+                    tvKcal = tv(numSize(size, 28f), ui.text(), true)
                     val c = card("Kalorien · ${kcalMode()} (antippen = wechseln)", tvKcal!!)
                     c.setOnClickListener {
                         val nm = if (kcalMode() == "Gesamt") "Aktiv" else "Gesamt"
@@ -709,118 +785,103 @@ class MainActivity : Activity() {
                     val c = HrChart(this)
                     c.setColors(ui.acc(), ui.sub())
                     chart = c
-                    val h = (210 * size / 100).coerceAtLeast(70)
                     val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-                    l.addView(c, LinearLayout.LayoutParams(-1, dp(h)))
-                    tgt.addView(card("Pulskurve", l))
+                    l.addView(c, LinearLayout.LayoutParams(-1, -1))
+                    val cd = card("Pulskurve", l)
+                    l.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+                    tgt.addView(cd)
                 }
                 "hist" -> { tvHist = tv(numSize(size, 20f), ui.text()); tgt.addView(card("Akku-Verlauf", tvHist!!)) }
             }
-            if (editMode && tgt.childCount > before) attachEdit(tgt.getChildAt(tgt.childCount - 1), id)
-        }
+        if (tgt.childCount == 0) return null
+        val c = tgt.getChildAt(0)
+        tgt.removeView(c)
+        return c
     }
-
-    // ===== Anordnen: verschieben (ein Finger) und stufenlos skalieren (zwei Finger) =====
-    private var editMode = false
-    private var scrollView: ScrollView? = null
 
     private fun dist(e: MotionEvent): Float {
         val dx = e.getX(0) - e.getX(1); val dy = e.getY(0) - e.getY(1)
         return sqrt(dx * dx + dy * dy)
     }
 
-    private fun saveScale(id: String, ratio: Float) {
-        val l = ui.tiles()
-        val i = l.indexOfFirst { it.first == id }
-        if (i < 0) return
-        val nw = (l[i].second * ratio).roundToInt().coerceIn(40, 200)
-        l[i] = Triple(id, nw, l[i].third)
-        ui.saveTiles(l)
-    }
-
-    private fun saveOrder(col: LinearLayout) {
-        val order = ArrayList<String>()
-        for (i in 0 until col.childCount) (col.getChildAt(i).tag as? String)?.let { order.add(it) }
-        val all = ui.tiles()
-        val slots = all.indices.filter { all[it].third }
-        val byId = all.associateBy { it.first }
-        for ((k, idx) in slots.withIndex()) {
-            val id = order.getOrNull(k) ?: continue
-            byId[id]?.let { all[idx] = it }
+    private fun saveAllRects(canvas: FrameLayout) {
+        val land = isLand()
+        val m = ui.rects(land)
+        for (i in 0 until canvas.childCount) {
+            val v = canvas.getChildAt(i)
+            val id = v.tag as? String ?: continue
+            val lp = v.layoutParams as FrameLayout.LayoutParams
+            m[id] = intArrayOf(lp.leftMargin * 1000 / canvas.width, lp.topMargin * 1000 / canvas.height,
+                lp.width * 1000 / canvas.width, lp.height * 1000 / canvas.height)
         }
-        ui.saveTiles(all)
+        ui.saveRects(land, m)
     }
 
-    private fun attachEdit(v: View, id: String) {
-        v.tag = id
-        (v.background as? GradientDrawable)?.setStroke(dp(2), Color.parseColor(ui.acc()))
-        var downY = 0f
-        var dragging = false
-        var pinching = false
-        var pinchStart = 1f
-        var ratio = 1f
-        var lastSwap = 0L
-        v.setOnTouchListener { view, e ->
-            val col = view.parent as? LinearLayout
-            if (col == null) return@setOnTouchListener false
+    private fun attachEdit(wrap: FrameLayout, id: String, canvas: FrameLayout) {
+        val acc = Color.parseColor(ui.acc())
+        (wrap.getChildAt(0).background as? GradientDrawable)?.setStroke(dp(2), acc)
+        val handle = View(this).apply {
+            background = GradientDrawable().apply { setColor(acc); cornerRadius = dp(8).toFloat() }
+            alpha = 0.9f
+        }
+        wrap.addView(handle, FrameLayout.LayoutParams(dp(34), dp(34), Gravity.BOTTOM or Gravity.END))
+        val minW = dp(70); val minH = dp(50)
+        fun lp() = wrap.layoutParams as FrameLayout.LayoutParams
+        var finished = false
+        fun commit() {
+            if (finished) return
+            finished = true
+            saveAllRects(canvas)
+            main.post { show("live") }
+        }
+
+        var sx = 0f; var sy = 0f; var l0 = 0; var t0 = 0; var w0 = 0; var h0 = 0
+        var pinching = false; var d0 = 1f
+        wrap.setOnTouchListener { _, e ->
+            val p = lp()
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    view.parent.requestDisallowInterceptTouchEvent(true)
-                    downY = e.rawY; dragging = true; pinching = false
-                    view.elevation = dp(8).toFloat(); view.alpha = 0.92f
+                    wrap.parent.requestDisallowInterceptTouchEvent(true)
+                    wrap.bringToFront()
+                    sx = e.rawX; sy = e.rawY; l0 = p.leftMargin; t0 = p.topMargin; w0 = p.width; h0 = p.height
+                    pinching = false
                 }
                 MotionEvent.ACTION_POINTER_DOWN -> if (e.pointerCount == 2) {
-                    pinching = true; dragging = false; ratio = 1f
-                    pinchStart = dist(e).coerceAtLeast(1f)
-                    view.translationY = 0f
+                    pinching = true; d0 = dist(e).coerceAtLeast(1f)
+                    w0 = p.width; h0 = p.height
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if (pinching && e.pointerCount >= 2) {
-                        ratio = (dist(e) / pinchStart).coerceIn(0.4f, 2.5f)
-                        view.scaleX = ratio.coerceIn(0.5f, 1.05f)
-                        view.scaleY = ratio.coerceIn(0.5f, 1.6f)
-                    } else if (dragging) {
-                        scrollView?.let { sv ->
-                            val h = resources.displayMetrics.heightPixels
-                            val before = sv.scrollY
-                            if (e.rawY > h - dp(150)) sv.scrollBy(0, dp(14)) else if (e.rawY < dp(170)) sv.scrollBy(0, -dp(14))
-                            downY -= (sv.scrollY - before)
-                        }
-                        view.translationY = e.rawY - downY
-                        val now = System.currentTimeMillis()
-                        if (now - lastSwap > 120) {
-                            val idx = col.indexOfChild(view)
-                            val cur = view.top + view.translationY + view.height / 2f
-                            if (idx > 0) {
-                                val prev = col.getChildAt(idx - 1)
-                                if (cur < prev.top + prev.height / 2f) {
-                                    col.removeView(view); col.addView(view, idx - 1)
-                                    downY -= (prev.height + dp(10)); lastSwap = now
-                                    view.translationY = e.rawY - downY
-                                }
-                            }
-                            if (lastSwap != now && idx < col.childCount - 1) {
-                                val next = col.getChildAt(idx + 1)
-                                if (cur > next.top + next.height / 2f) {
-                                    col.removeView(view); col.addView(view, idx + 1)
-                                    downY += (next.height + dp(10)); lastSwap = now
-                                    view.translationY = e.rawY - downY
-                                }
-                            }
-                        }
+                        val r = dist(e) / d0
+                        p.width = (w0 * r).toInt().coerceIn(minW, canvas.width - p.leftMargin)
+                        p.height = (h0 * r).toInt().coerceIn(minH, canvas.height - p.topMargin)
+                        wrap.layoutParams = p
+                    } else if (!pinching) {
+                        p.leftMargin = (l0 + e.rawX - sx).toInt().coerceIn(0, canvas.width - p.width)
+                        p.topMargin = (t0 + e.rawY - sy).toInt().coerceIn(0, canvas.height - p.height)
+                        wrap.layoutParams = p
                     }
                 }
-                MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    if (pinching) {
-                        pinching = false
-                        saveScale(id, ratio)
-                        main.post { show("live") }
-                    } else if (dragging && e.actionMasked != MotionEvent.ACTION_POINTER_UP) {
-                        dragging = false
-                        saveOrder(col)
-                        main.post { show("live") }
-                    }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_UP -> commit()
+            }
+            true
+        }
+
+        var hx = 0f; var hy = 0f
+        handle.setOnTouchListener { _, e ->
+            val p = lp()
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    wrap.parent.requestDisallowInterceptTouchEvent(true)
+                    wrap.bringToFront()
+                    hx = e.rawX; hy = e.rawY; w0 = p.width; h0 = p.height
                 }
+                MotionEvent.ACTION_MOVE -> {
+                    p.width = (w0 + e.rawX - hx).toInt().coerceIn(minW, canvas.width - p.leftMargin)
+                    p.height = (h0 + e.rawY - hy).toInt().coerceIn(minH, canvas.height - p.topMargin)
+                    wrap.layoutParams = p
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> commit()
             }
             true
         }
@@ -1002,7 +1063,7 @@ class MainActivity : Activity() {
         body.addView(card("Akzentfarbe", accRow))
 
         body.addView(tv(13f, ui.sub()).apply {
-            text = "Kacheln antippen = auf dem Hauptbildschirm anzeigen oder verstecken. Reihenfolge und Größe änderst du auf dem Hauptbildschirm mit „Anordnen“."
+            text = "Kacheln antippen = auf dem Hauptbildschirm anzeigen oder verstecken. Position und Größe änderst du auf dem Hauptbildschirm mit „Anordnen“ (Hoch- und Querformat getrennt)."
             setPadding(0, dp(4), 0, dp(8))
         })
 
@@ -1025,6 +1086,7 @@ class MainActivity : Activity() {
             ui.saveTiles(UiSettings.DEFAULT.split(",").map {
                 val s = it.split(":"); Triple(s[0], s[1].toInt(), s[2] == "1")
             })
+            ui.resetCanvas()
             show("layout")
         })
     }
