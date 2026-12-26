@@ -119,15 +119,18 @@ class UiSettings(ctx: Context) {
         get() = sp.getString("accent", "Rot")!!
         set(v) { sp.edit().putString("accent", v).apply() }
 
-    /** Liste aus (id, größe 1..3, sichtbar). Fehlende Kacheln werden hinten ergänzt. */
+    /** Alte Stufen 1..3 werden in Prozent umgerechnet, neue Werte sind schon Prozent (40..200). */
+    private fun sizeToPct(v: Int) = when (v) { 1 -> 55; 2 -> 80; 3 -> 100; else -> v.coerceIn(40, 200) }
+
+    /** Liste aus (id, Größe in Prozent, sichtbar). Fehlende Kacheln werden hinten ergänzt. */
     fun tiles(): MutableList<Triple<String, Int, Boolean>> {
         val out = ArrayList<Triple<String, Int, Boolean>>()
         for (p in sp.getString("tiles", DEFAULT)!!.split(",")) {
             val s = p.split(":")
             if (s.size == 3 && TILES.containsKey(s[0]))
-                out.add(Triple(s[0], s[1].toIntOrNull()?.coerceIn(1, 3) ?: 2, s[2] == "1"))
+                out.add(Triple(s[0], sizeToPct(s[1].toIntOrNull() ?: 2), s[2] == "1"))
         }
-        for (id in TILES.keys) if (out.none { it.first == id }) { if (id == "clock") out.add(0, Triple(id, 2, true)) else out.add(Triple(id, 2, true)) }
+        for (id in TILES.keys) if (out.none { it.first == id }) { if (id == "clock") out.add(0, Triple(id, 80, true)) else out.add(Triple(id, 80, true)) }
         return out
     }
 
