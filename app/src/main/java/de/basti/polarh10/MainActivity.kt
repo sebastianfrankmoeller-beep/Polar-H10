@@ -180,6 +180,7 @@ class MainActivity : Activity() {
     private var tvTime: TextView? = null
     private var chart: HrChart? = null
     private var tvHist: TextView? = null
+    private var tvClock: TextView? = null
     private var tvRec: TextView? = null
     private var deviceBox: LinearLayout? = null
     private var tvSensorStrap: TextView? = null
@@ -610,7 +611,7 @@ class MainActivity : Activity() {
     private fun clearRefs() {
         tvStatus = null; tvBat = null; barBat = null; tvBatInfo = null; tvHr = null; tvHrInfo = null
         tvZone = null; tvZoneRange = null; tvHrv = null; tvKcal = null; tvLoad = null; tvStats = null
-        tvTime = null; chart = null; tvHist = null; tvRec = null; deviceBox = null
+        tvTime = null; chart = null; tvHist = null; tvClock = null; tvRec = null; deviceBox = null
         tvSensorStrap = null
     }
 
@@ -668,6 +669,7 @@ class MainActivity : Activity() {
                     tvBatInfo = tv(13f, ui.sub()); l.addView(tvBatInfo)
                     tgt.addView(card("Batterie", l))
                 }
+                "clock" -> { tvClock = tv(numSize(size, 56f), ui.text(), true); tgt.addView(card("Uhrzeit", tvClock!!)) }
                 "hr" -> {
                     val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
                     tvHr = tv(numSize(size, 72f), ui.acc(), true); l.addView(tvHr)
@@ -717,39 +719,57 @@ class MainActivity : Activity() {
         }
     }
 
-    // Zwei-Finger-Zoom auf einer Kachel: größer/kleiner
+    // Zwei-Finger-Zoom auf einer Kachel: größer/kleiner (eigene Auswertung der Finger)
     private val tileViews = ArrayList<Pair<String, View>>()
     private var pinchId: String? = null
-    private var pinchTotal = 1f
-    private val pinch by lazy {
-        ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-            override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
-                pinchTotal = 1f
-                pinchId = null
-                val fx = d.focusX; val fy = d.focusY
-                val loc = IntArray(2)
-                for ((id, v) in tileViews) {
-                    v.getLocationInWindow(loc)
-                    if (fx >= loc[0] && fx <= loc[0] + v.width && fy >= loc[1] && fy <= loc[1] + v.height) { pinchId = id; break }
-                }
-                return pinchId != null
-            }
-            override fun onScale(d: ScaleGestureDetector): Boolean { pinchTotal *= d.scaleFactor; return true }
-            override fun onScaleEnd(d: ScaleGestureDetector) {
-                val id = pinchId ?: return
-                val l = ui.tiles()
-                val i = l.indexOfFirst { it.first == id }
-                if (i < 0) return
-                val old = l[i].second
-                val nw = when { pinchTotal > 1.1f -> old + 1; pinchTotal < 0.9f -> old - 1; else -> old }.coerceIn(1, 3)
-                pinchId = null
-                if (nw != old) { l[i] = Triple(id, nw, l[i].third); ui.saveTiles(l); show("live") }
-            }
-        })
+    private var pinchStart = 0f
+
+    private fun dist(ev: MotionEvent): Float {
+        val dx = ev.getX(0) - ev.getX(1); val dy = ev.getY(0) - ev.getY(1)
+        return sqrt(dx * dx + dy * dy)
+    }
+
+    private fun changeTileSize(id: String, dir: Int) {
+        val l = ui.tiles()
+        val i = l.indexOfFirst { it.first == id }
+        if (i < 0) return
+        val old = l[i].second
+        val nw = (old + dir).coerceIn(1, 3)
+        if (nw == old) {
+            android.widget.Toast.makeText(this, if (dir > 0) "Schon die größte Stufe" else "Schon die kleinste Stufe", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        l[i] = Triple(id, nw, l[i].third)
+        ui.saveTiles(l)
+        android.widget.Toast.makeText(this, "Größe: " + (when (nw) { 1 -> "klein"; 2 -> "mittel"; else -> "groß" }), android.widget.Toast.LENGTH_SHORT).show()
+        show("live")
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        if (screen == "live") pinch.onTouchEvent(ev)
+        if (screen == "live") {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_POINTER_DOWN -> if (ev.pointerCount == 2) {
+                    pinchStart = dist(ev)
+                    val fy = (ev.getY(0) + ev.getY(1)) / 2
+                    val loc = IntArray(2)
+                    var best: String? = null; var bestD = Float.MAX_VALUE
+                    for ((id, v) in tileViews) {
+                        v.getLocationInWindow(loc)
+                        val mid = loc[1] + v.height / 2f
+                        val d = if (fy >= loc[1] && fy <= loc[1] + v.height) 0f else Math.abs(fy - mid)
+                        if (d < bestD) { bestD = d; best = id }
+                    }
+                    pinchId = best
+                }
+                MotionEvent.ACTION_POINTER_UP -> if (ev.pointerCount == 2 && pinchId != null && pinchStart > 0f) {
+                    val ratio = dist(ev) / pinchStart
+                    val id = pinchId!!
+                    pinchId = null; pinchStart = 0f
+                    if (ratio > 1.2f) changeTileSize(id, 1) else if (ratio < 0.8f) changeTileSize(id, -1)
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { pinchId = null; pinchStart = 0f }
+            }
+        }
         return super.dispatchTouchEvent(ev)
     }
 
@@ -769,6 +789,7 @@ class MainActivity : Activity() {
         if (screen != "live") return
         tvStatus?.text = statusMsg
         tvSensorStrap?.text = "Brustgurt: " + (if (strap.addr == null) "nicht gewählt" else "${strap.name} · ${strap.status}")
+        tvClock?.text = SimpleDateFormat("HH:mm:ss", Locale.GERMANY).format(Date())
         tvRec?.text = if (recording) "■ Training beenden" else "● Training starten"
 
         val battery = strap.battery
