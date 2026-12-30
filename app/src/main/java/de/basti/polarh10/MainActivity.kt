@@ -38,6 +38,7 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.util.TypedValue
 import android.view.ViewTreeObserver
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -452,8 +453,9 @@ class MainActivity : Activity() {
         if (recording) {
             if (lastSampleT > 0) {
                 val dtMin = (now - lastSampleT).coerceAtMost(5000) / 60000.0
-                kcal += profile.kcalPerMin(hr) * dtMin
-                kcalActive += (profile.kcalPerMin(hr) - profile.bmrPerMin()).coerceAtLeast(0.0) * dtMin
+                val act = (profile.kcalPerMin(hr) - profile.bmrPerMin()).coerceAtLeast(0.0) * profile.kcalFactor
+                kcalActive += act * dtMin
+                kcal += (act + profile.bmrPerMin()) * dtMin
                 trimp += profile.trimpPerMin(hr) * dtMin
             }
             if (lastSampleT == 0L || now - samples.last().t >= 1000) samples.add(Sample(now, hr))
@@ -743,55 +745,76 @@ class MainActivity : Activity() {
         refreshUi()
     }
 
+    /** Große Zahl: füllt den freien Platz der Kachel, Schrift passt sich stufenlos an. */
+    private fun big(color: String, bold: Boolean = true, lines: Int = 1) = TextView(this).apply {
+        setTextColor(Color.parseColor(color))
+        if (bold) typeface = Typeface.DEFAULT_BOLD
+        gravity = Gravity.CENTER_VERTICAL or Gravity.START
+        maxLines = lines
+        includeFontPadding = false
+        setAutoSizeTextTypeUniformWithConfiguration(8, 300, 1, TypedValue.COMPLEX_UNIT_SP)
+    }
+
+    private fun small(color: String) = tv(11f, color).apply { maxLines = 2 }
+
+    /** Kachel: kleine, dezente Überschrift, darunter der Wert über die ganze restliche Fläche. */
+    private fun tileCard(title: String, content: View, vararg extra: View): LinearLayout {
+        val c = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(7), dp(12), dp(8))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(16).toFloat(); setColor(Color.parseColor(ui.card()))
+            }
+        }
+        c.addView(tv(9f, ui.sub()).apply {
+            text = title.uppercase(); alpha = 0.6f; maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        c.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
+        for (v in extra) c.addView(v)
+        return c
+    }
+
     private fun buildTile(id: String, size: Int): View? {
         val tgt = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
             when (id) {
                 "bat" -> {
-                    val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-                    tvBat = tv(numSize(size, 56f), ui.text(), true); l.addView(tvBat)
+                    tvBat = big(ui.text())
                     barBat = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
-                    l.addView(barBat, LinearLayout.LayoutParams(-1, dp(10)))
-                    tvBatInfo = tv(maxOf(9f, numSize(size, 13f)), ui.sub()); l.addView(tvBatInfo)
-                    tgt.addView(card("Batterie", l))
+                    tvBatInfo = small(ui.sub())
+                    tgt.addView(tileCard("Batterie", tvBat!!,
+                        barBat!!.also { it.layoutParams = LinearLayout.LayoutParams(-1, dp(8)).apply { topMargin = dp(2) } }, tvBatInfo!!))
                 }
-                "clock" -> { tvClock = tv(numSize(size, 40f), ui.text(), true); tgt.addView(card("Uhrzeit", tvClock!!)) }
+                "clock" -> { tvClock = big(ui.text()); tgt.addView(tileCard("Uhrzeit", tvClock!!)) }
                 "hr" -> {
-                    val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-                    tvHr = tv(numSize(size, 72f), ui.acc(), true); l.addView(tvHr)
-                    tvHrInfo = tv(maxOf(9f, numSize(size, 13f)), ui.sub()); l.addView(tvHrInfo)
-                    tgt.addView(card("Puls (bpm)", l))
+                    tvHr = big(ui.acc()); tvHrInfo = small(ui.sub())
+                    tgt.addView(tileCard("Puls (bpm)", tvHr!!, tvHrInfo!!))
                 }
                 "zone" -> {
-                    val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-                    tvZone = tv(numSize(size, 22f), ui.text(), true); l.addView(tvZone)
-                    tvZoneRange = tv(maxOf(9f, numSize(size, 13f)), ui.sub()); l.addView(tvZoneRange)
-                    tgt.addView(card("Pulszone", l))
+                    tvZone = big(ui.text()); tvZoneRange = small(ui.sub())
+                    tgt.addView(tileCard("Pulszone", tvZone!!, tvZoneRange!!))
                 }
-                "hrv" -> { tvHrv = tv(numSize(size, 26f), ui.text(), true); tgt.addView(card("HRV (RMSSD)", tvHrv!!)) }
+                "hrv" -> { tvHrv = big(ui.text()); tgt.addView(tileCard("HRV (RMSSD)", tvHrv!!)) }
                 "kcal" -> {
-                    tvKcal = tv(numSize(size, 28f), ui.text(), true)
-                    val c = card("Kalorien · ${kcalMode()} (antippen = wechseln)", tvKcal!!)
-                    c.setOnClickListener {
+                    tvKcal = big(ui.text())
+                    val c = tileCard("Kalorien · ${kcalMode()}", tvKcal!!)
+                    if (!editMode) c.setOnClickListener {
                         val nm = if (kcalMode() == "Gesamt") "Aktiv" else "Gesamt"
                         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("kcalMode", nm).apply()
                         show("live")
                     }
                     tgt.addView(c)
                 }
-                "load" -> { tvLoad = tv(numSize(size, 34f), ui.text(), true); tgt.addView(card("Belastung (TRIMP)", tvLoad!!)) }
-                "stats" -> { tvStats = tv(numSize(size, 24f), ui.text()); tgt.addView(card("Min / Ø / Max", tvStats!!)) }
-                "time" -> { tvTime = tv(numSize(size, 34f), ui.text(), true); tgt.addView(card("Trainingszeit", tvTime!!)) }
+                "load" -> { tvLoad = big(ui.text()); tgt.addView(tileCard("Belastung (TRIMP)", tvLoad!!)) }
+                "stats" -> { tvStats = big(ui.text(), false); tgt.addView(tileCard("Min / Ø / Max", tvStats!!)) }
+                "time" -> { tvTime = big(ui.text()); tgt.addView(tileCard("Trainingszeit", tvTime!!)) }
                 "chart" -> {
                     val c = HrChart(this)
                     c.setColors(ui.acc(), ui.sub())
                     chart = c
-                    val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-                    l.addView(c, LinearLayout.LayoutParams(-1, -1))
-                    val cd = card("Pulskurve", l)
-                    l.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
-                    tgt.addView(cd)
+                    tgt.addView(tileCard("Pulskurve", c))
                 }
-                "hist" -> { tvHist = tv(numSize(size, 20f), ui.text()); tgt.addView(card("Akku-Verlauf", tvHist!!)) }
+                "hist" -> { tvHist = big(ui.text(), false, 8); tgt.addView(tileCard("Akku-Verlauf", tvHist!!)) }
             }
         if (tgt.childCount == 0) return null
         val c = tgt.getChildAt(0)
@@ -934,7 +957,7 @@ class MainActivity : Activity() {
 
         tvHrv?.text = if (rmssd >= 0) "${rmssd.roundToInt()} ms  (Ø RR ${avgRr.roundToInt()} ms)" else "sammle Daten …"
         val kShow = if (kcalMode() == "Aktiv") kcalActive else kcal
-        tvKcal?.text = if (recording) "${kShow.roundToInt()} kcal" else if (kcal > 0) "${kShow.roundToInt()} kcal (letztes)" else "Training starten"
+        tvKcal?.text = if (recording) "${kShow.roundToInt()} kcal" else if (kcal > 0) "${kShow.roundToInt()} kcal (letztes)" else "– kcal"
         tvLoad?.text = if (recording || trimp > 0) "${trimp.roundToInt()}" else "–"
         tvStats?.text = if (hrCount > 0) "Min $hrMin · Ø ${hrSum / hrCount} · Max $hrMax bpm" else "–"
         tvTime?.text = if (recording) fmt((System.currentTimeMillis() - recStart) / 1000) else "–"
@@ -1012,12 +1035,14 @@ class MainActivity : Activity() {
         val eWeight = field("%.1f".format(Locale.US, profile.weight), dec)
         val eRest = field(profile.rest.toString(), num)
         val eMax = field(if (profile.maxManual > 0) profile.maxManual.toString() else "", num)
+        val eFactor = field("%.2f".format(Locale.US, profile.kcalFactor), dec)
 
         body.addView(card("Geburtsdatum (TT.MM.JJJJ)", eBirth))
         body.addView(card("Größe (cm)", eHeight))
         body.addView(card("Gewicht (kg)", eWeight))
         body.addView(card("Ruhepuls (bpm)", eRest))
         body.addView(card("Max-Puls (leer = automatisch)", eMax))
+        body.addView(card("Kalorien-Korrektur (1,00 = Formel pur, Garmin-Abgleich ca. 0,78)", eFactor))
 
         val saved = tv(14f, "#34D399").apply { setPadding(0, 0, 0, dp(8)) }
         val info = tv(13f, ui.sub())
@@ -1033,6 +1058,7 @@ class MainActivity : Activity() {
             profile.weight = eWeight.text.toString().replace(',', '.').toDoubleOrNull() ?: profile.weight
             profile.rest = eRest.text.toString().toIntOrNull() ?: profile.rest
             profile.maxManual = eMax.text.toString().toIntOrNull() ?: 0
+            profile.kcalFactor = (eFactor.text.toString().replace(',', '.').toDoubleOrNull() ?: profile.kcalFactor).coerceIn(0.3, 1.5)
             updInfo()
             val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
             imm.hideSoftInputFromWindow(body.windowToken, 0)

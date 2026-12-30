@@ -32,6 +32,11 @@ class Profile(ctx: Context) {
         get() = sp.getInt("maxManual", 0)
         set(v) { sp.edit().putInt("maxManual", v).apply() }
 
+    /** Korrektur der Keytel-Formel (liegt bei fitten Sportlern zu hoch); abgeglichen mit Garmin. */
+    var kcalFactor: Double
+        get() = sp.getFloat("kcalFactor", 0.78f).toDouble()
+        set(v) { sp.edit().putFloat("kcalFactor", v.toFloat()).apply() }
+
     fun age(): Int {
         return try {
             val d = SimpleDateFormat("dd.MM.yyyy", Locale.GERMANY).parse(birth)!!
